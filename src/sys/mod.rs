@@ -7,6 +7,7 @@ pub mod notifications;
 pub mod portals;
 pub mod telemetry;
 pub mod upower;
+pub mod volume;
 
 use crate::ai::{self, AiRequest};
 use crate::config::AiConfig;
@@ -31,6 +32,7 @@ pub fn spawn_system_watchers(
     rt.spawn(upower::run_upower_watcher(tx.clone()));
     rt.spawn(bluez::run_bluez_watcher(tx.clone()));
     rt.spawn(notifications::run_notification_monitor(tx.clone()));
+    rt.spawn(volume::run_volume_watcher(tx.clone()));
     rt.spawn(klipper::run_klipper_watcher(tx.clone(), clip_copy_rx));
     rt.spawn(mpris::run_mpris_watcher(tx.clone(), media_cmd_rx, db.clone()));
     rt.spawn(portals::run_global_shortcuts_portal(tx.clone()));

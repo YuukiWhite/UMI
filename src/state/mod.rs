@@ -5,6 +5,7 @@ use crate::ai::AiResponse;
 use crate::config::{NotchPageId, UmiConfig};
 use crate::lyrics::LyricLine;
 use crate::quota::QuotaSnapshot;
+use crate::state::machine::NotificationKind;
 use crate::sys::telemetry::WeatherSnapshot;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -14,6 +15,7 @@ pub struct MediaSnapshot {
     pub bus_name: Option<String>,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub playing: bool,
     pub duration_us: i64,
     pub position_us: i64,
@@ -43,6 +45,12 @@ impl MediaSnapshot {
         } else {
             pos
         }
+    }
+
+    /// Playback position in ms adjusted by user's lyrics sync calibration offset.
+    pub fn lyrics_position_ms(&self, offset_ms: i32) -> u64 {
+        let pos_ms = self.live_position_us() / 1000;
+        (pos_ms + offset_ms as i64).max(0) as u64
     }
 }
 
@@ -96,6 +104,11 @@ pub enum AppEvent {
         app: String,
         sender: String,
         body: String,
+        kind: NotificationKind,
+    },
+    VolumeChanged {
+        pct: u8,
+        muted: bool,
     },
     MediaUpdated(MediaSnapshot),
     LyricsUpdated {

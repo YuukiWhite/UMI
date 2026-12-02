@@ -1,11 +1,24 @@
-use crate::config::NotchPageId;
+use crate::config::{FaithTradition, NotchPageId};
 use std::collections::VecDeque;
 
-/// Four exact size tiers specified in design.figcraft and PRD.md v2.0 (base 1.0x dp).
+/// Categorized notification badge types so Prayer/Sholat, ZapZap/WhatsApp, Focus, Mail, etc. have distinct icons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    Prayer(FaithTradition),
+    WhatsApp,
+    Chat,
+    Pomodoro,
+    Mail,
+    Calendar,
+    System,
+}
+
+/// Size tiers specified in design.figcraft (base 1.0x dp).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotchTier {
     Minimal,
     Compact,
+    VolumeHud,
     Peek,
     Expanded,
     Wide,
@@ -34,6 +47,12 @@ impl NotchTier {
                 bottom_radius_dp: 14.0,
                 ear_radius_dp: 10.0,
             },
+            Self::VolumeHud => TierGeometry {
+                width_dp: 280.0,
+                height_dp: 34.0,
+                bottom_radius_dp: 16.0,
+                ear_radius_dp: 11.0,
+            },
             Self::Peek => TierGeometry {
                 width_dp: 310.0,
                 height_dp: 60.0,
@@ -56,15 +75,21 @@ impl NotchTier {
     }
 }
 
-/// All 18 Notch states from design.figcraft (plus InNotchSettings overlay).
+/// All Notch states from design.figcraft (plus Volume HUD v2.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum NotchState {
     // Compact (01 - 02)
     Resting,
     Closed,
-    // Peek Alerts (03 - 05, 18)
-    Notification { app: String, sender: String, body: String },
+    // Peek Alerts (03 - 05, 18 + v2.1 Volume HUD)
+    Volume { pct: u8, muted: bool },
+    Notification {
+        app: String,
+        sender: String,
+        body: String,
+        kind: NotificationKind,
+    },
     Headphones { device: String, battery_pct: u8 },
     Charging { battery_pct: u8 },
     QuotaLow { provider: String, remaining_pct: u8, resets_in: String },
@@ -95,6 +120,7 @@ impl NotchState {
                     NotchTier::Compact
                 }
             }
+            Self::Volume { .. } => NotchTier::VolumeHud,
             Self::Notification { .. }
             | Self::Headphones { .. }
             | Self::Charging { .. }
@@ -119,7 +145,8 @@ impl NotchState {
     pub fn is_peek(&self) -> bool {
         matches!(
             self,
-            Self::Notification { .. }
+            Self::Volume { .. }
+                | Self::Notification { .. }
                 | Self::Headphones { .. }
                 | Self::Charging { .. }
                 | Self::QuotaLow { .. }
@@ -144,6 +171,7 @@ impl NotchState {
         match self {
             Self::Resting => "01-resting",
             Self::Closed => "02-closed",
+            Self::Volume { .. } => "02c-volume-hud",
             Self::Notification { .. } => "03-notification",
             Self::Headphones { .. } => "04-headphones",
             Self::Charging { .. } => "05-charging",
@@ -338,6 +366,17 @@ impl StateMachine {
         self.idle_mascot_eyes = enabled;
         if self.current.is_compact() {
             self.current = self.compact_default();
+        }
+    }
+
+    /// Show or live-update Volume HUD without interrupting expanded interactive views.
+    /// Returns true if the notch switched into or updated the Volume HUD state.
+    pub fn show_volume_hud(&mut self, pct: u8, muted: bool) -> bool {
+        if self.current.is_compact() || matches!(self.current, NotchState::Volume { .. }) {
+            self.current = NotchState::Volume { pct, muted };
+            true
+        } else {
+            false
         }
     }
 }

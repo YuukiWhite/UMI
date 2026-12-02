@@ -1,6 +1,6 @@
-use crate::config::{NotchPageId, NotchStyle, UmiConfig};
+use crate::config::{FaithTradition, NotchPageId, NotchStyle, UmiConfig};
 use crate::lyrics::active_line_index;
-use crate::state::machine::{NotchState, StateMachine};
+use crate::state::machine::{NotchState, NotificationKind, StateMachine};
 use crate::state::spring::NotchSpring;
 use crate::quota::QuotaStatus;
 use crate::state::{ClipboardEntry, LyricsData, MediaSnapshot};
@@ -35,6 +35,8 @@ pub struct RenderFrame {
     pub glass_mix: f64,
     pub has_style_anim: bool,
     pub mascot_happy_boost: f64,
+    pub volume_anim_pct: f64,
+    pub volume_event_age_sec: f64,
 }
 
 pub struct LiveData<'a> {
@@ -43,6 +45,7 @@ pub struct LiveData<'a> {
     pub album_art: Option<&'a ImageSurface>,
     pub lyrics: &'a LyricsData,
     pub lyrics_scroll_idx: f64,
+    pub lyrics_offset_ms: i32,
     pub clipboard: &'a [ClipboardEntry],
     pub copied_flash_idx: Option<usize>,
     pub phase3: Phase3Data<'a>,
@@ -73,6 +76,9 @@ pub struct MusicHitZones {
     pub next_btn: RectF,
     pub lyric_prev_line: Option<RectF>,
     pub lyric_next_line: Option<RectF>,
+    pub lyric_nudge_slower: Option<RectF>,
+    pub lyric_nudge_reset: Option<RectF>,
+    pub lyric_nudge_faster: Option<RectF>,
 }
 
 pub struct ClipboardHitZones {
@@ -119,6 +125,8 @@ impl RenderFrame {
             glass_mix: 0.0,
             has_style_anim: false,
             mascot_happy_boost: 0.0,
+            volume_anim_pct: 0.0,
+            volume_event_age_sec: 1.0,
         }
     }
 
@@ -229,6 +237,24 @@ impl RenderFrame {
                     w: 328.0 * unit,
                     h: 36.0 * unit,
                 }),
+                lyric_nudge_slower: Some(RectF {
+                    x: x + 112.0 * unit,
+                    y: top_y + 82.0 * unit,
+                    w: 48.0 * unit,
+                    h: 22.0 * unit,
+                }),
+                lyric_nudge_reset: Some(RectF {
+                    x: x + 160.0 * unit,
+                    y: top_y + 82.0 * unit,
+                    w: 56.0 * unit,
+                    h: 22.0 * unit,
+                }),
+                lyric_nudge_faster: Some(RectF {
+                    x: x + 216.0 * unit,
+                    y: top_y + 82.0 * unit,
+                    w: 48.0 * unit,
+                    h: 22.0 * unit,
+                }),
             }
         } else {
             MusicHitZones {
@@ -264,6 +290,9 @@ impl RenderFrame {
                 },
                 lyric_prev_line: None,
                 lyric_next_line: None,
+                lyric_nudge_slower: None,
+                lyric_nudge_reset: None,
+                lyric_nudge_faster: None,
             }
         }
     }
@@ -877,32 +906,34 @@ fn draw_live_eq(
     }
 }
 
-/// Peek States (03 Notification, 04 Headphones, 05 Charging, 18 QuotaLow) — 1:1 FigCraft 403x78 @ 1.3x.
+/// Peek States (Volume HUD, 03 Notification, 04 Headphones, 05 Charging, 18 QuotaLow).
 fn draw_peek_shell(cr: &Context, frame: &RenderFrame, top_y: f64, state: &NotchState) {
     let unit = frame.scale / 1.3;
     let w = 310.0 * frame.scale;
     let x = frame.notch_x + (frame.notch_w - w) * 0.5;
 
     match state {
-        NotchState::Notification { app, sender, body } => {
-            // 03 · Notification: #25D366 rounded-square + white chat bubble
-            draw_rounded_rect(cr, x + 24.0 * unit, top_y + 21.0 * unit, 36.0 * unit, 36.0 * unit, 10.0 * unit);
-            cr.set_source_rgb(0.145, 0.827, 0.400);
-            let _ = cr.fill();
+        NotchState::Volume { pct, muted } => {
+            draw_volume_hud(cr, frame, top_y, *pct, *muted);
+        }
+        NotchState::Notification {
+            app,
+            sender,
+            body,
+            kind,
+        } => {
+            draw_notification_badge(cr, x + 24.0 * unit, top_y + 21.0 * unit, 36.0 * unit, unit, *kind);
 
-            // Chat bubble glyph inside green badge
-            cr.new_sub_path();
-            cr.arc(x + 42.0 * unit, top_y + 38.0 * unit, 8.5 * unit, 0.0, 2.0 * PI);
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            let _ = cr.fill();
-            cr.new_sub_path();
-            cr.move_to(x + 35.5 * unit, top_y + 43.0 * unit);
-            cr.line_to(x + 34.0 * unit, top_y + 48.0 * unit);
-            cr.line_to(x + 40.0 * unit, top_y + 45.5 * unit);
-            cr.close_path();
-            let _ = cr.fill();
-
-            text::draw_text_baseline(cr, app, x + 72.0 * unit, top_y + 26.0 * unit, Some(270.0 * unit), 11.0 * unit, false, (1.0, 1.0, 1.0, 0.45));
+            text::draw_text_baseline(
+                cr,
+                app,
+                x + 72.0 * unit,
+                top_y + 26.0 * unit,
+                Some(270.0 * unit),
+                11.0 * unit,
+                false,
+                (1.0, 1.0, 1.0, 0.45),
+            );
 
             cr.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
             cr.set_font_size(11.0 * unit);
@@ -910,8 +941,26 @@ fn draw_peek_shell(cr: &Context, frame: &RenderFrame, top_y: f64, state: &NotchS
             cr.move_to(x + 355.0 * unit, top_y + 26.0 * unit);
             let _ = cr.show_text("now");
 
-            text::draw_text_baseline(cr, sender, x + 72.0 * unit, top_y + 44.5 * unit, Some(300.0 * unit), 14.0 * unit, true, (1.0, 1.0, 1.0, 1.0));
-            text::draw_text_baseline(cr, body, x + 72.0 * unit, top_y + 62.5 * unit, Some(310.0 * unit), 12.0 * unit, false, (1.0, 1.0, 1.0, 0.66));
+            text::draw_text_baseline(
+                cr,
+                sender,
+                x + 72.0 * unit,
+                top_y + 44.5 * unit,
+                Some(300.0 * unit),
+                14.0 * unit,
+                true,
+                (1.0, 1.0, 1.0, 1.0),
+            );
+            text::draw_text_baseline(
+                cr,
+                body,
+                x + 72.0 * unit,
+                top_y + 62.5 * unit,
+                Some(310.0 * unit),
+                12.0 * unit,
+                false,
+                (1.0, 1.0, 1.0, 0.66),
+            );
         }
         NotchState::Headphones { device, battery_pct } => {
             // 04 · Headphones: #5EC2FF ring + Bluetooth rune + right #0D1A26 headphones badge
@@ -1009,6 +1058,350 @@ fn draw_peek_shell(cr: &Context, frame: &RenderFrame, top_y: f64, state: &NotchS
             }
         }
         _ => {}
+    }
+}
+
+/// Slim animated Volume HUD (280×34 dp / 364×44 px @ 1.3x) — auto-hides after 1.6s.
+fn draw_volume_hud(cr: &Context, frame: &RenderFrame, top_y: f64, pct: u8, muted: bool) {
+    let unit = frame.scale / 1.3;
+    let w = 280.0 * frame.scale;
+    let h = 34.0 * frame.scale;
+    let age = frame.volume_event_age_sec.max(0.0);
+
+    // Gentle horizontal micro-shake when muted; subtle rubber-band stretch at 100%
+    let shake_x = if muted && age < 0.35 {
+        (age * 38.0).sin() * 3.0 * (1.0 - age / 0.35) * unit
+    } else {
+        0.0
+    };
+    let max_stretch = if !muted && pct >= 100 && age < 0.28 {
+        ((age / 0.28) * PI).sin() * 4.5 * unit
+    } else {
+        0.0
+    };
+
+    let x = frame.notch_x + (frame.notch_w - w) * 0.5 + shake_x;
+    let cy = top_y + h * 0.5;
+
+    // Speaker icon (left)
+    let spk_x = x + 22.0 * unit;
+    let spk_col = if muted {
+        (0.973, 0.443, 0.443) // #F87171
+    } else if pct >= 95 {
+        (0.961, 0.620, 0.043) // #F59E0B
+    } else {
+        (0.220, 0.741, 0.973) // #38BDF8
+    };
+    cr.set_source_rgb(spk_col.0, spk_col.1, spk_col.2);
+    cr.new_sub_path();
+    cr.move_to(spk_x, cy - 2.6 * unit);
+    cr.line_to(spk_x + 4.2 * unit, cy - 2.6 * unit);
+    cr.line_to(spk_x + 9.4 * unit, cy - 6.8 * unit);
+    cr.line_to(spk_x + 9.4 * unit, cy + 6.8 * unit);
+    cr.line_to(spk_x + 4.2 * unit, cy + 2.6 * unit);
+    cr.line_to(spk_x, cy + 2.6 * unit);
+    cr.close_path();
+    let _ = cr.fill();
+
+    cr.set_line_cap(cairo::LineCap::Round);
+    if muted {
+        cr.set_line_width(1.8 * unit);
+        cr.move_to(spk_x + 12.5 * unit, cy - 3.6 * unit);
+        cr.line_to(spk_x + 19.5 * unit, cy + 3.6 * unit);
+        let _ = cr.stroke();
+        cr.move_to(spk_x + 19.5 * unit, cy - 3.6 * unit);
+        cr.line_to(spk_x + 12.5 * unit, cy + 3.6 * unit);
+        let _ = cr.stroke();
+    } else {
+        let waves = if pct == 0 {
+            0
+        } else if pct <= 35 {
+            1
+        } else if pct <= 75 {
+            2
+        } else {
+            3
+        };
+        let pulse = 1.0 + 0.12 * (frame.anim_time_sec * 8.0).sin().abs();
+        for wv in 0..waves {
+            let r = (3.8 + (wv as f64) * 3.1) * unit * if wv + 1 == waves { pulse } else { 1.0 };
+            cr.set_line_width((1.65 - (wv as f64) * 0.1) * unit);
+            cr.new_sub_path();
+            cr.arc(spk_x + 10.0 * unit, cy, r, -0.58, 0.58);
+            let _ = cr.stroke();
+        }
+    }
+
+    // Track + animated fill bar
+    let track_x = x + 60.0 * unit;
+    let track_w = 228.0 * unit + max_stretch;
+    let track_h = 6.0 * unit;
+    let track_y = cy - track_h * 0.5;
+    draw_rounded_rect(cr, track_x, track_y, track_w, track_h, track_h * 0.5);
+    if muted {
+        cr.set_source_rgba(0.937, 0.267, 0.267, 0.18);
+    } else {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.12);
+    }
+    let _ = cr.fill();
+
+    let anim_frac = if muted {
+        0.0
+    } else {
+        (frame.volume_anim_pct / 100.0).clamp(0.0, 1.0)
+    };
+    if anim_frac > 0.005 {
+        let fw = (track_w * anim_frac).max(track_h);
+        draw_rounded_rect(cr, track_x, track_y, fw, track_h, track_h * 0.5);
+        let grad = LinearGradient::new(track_x, track_y, track_x + track_w, track_y);
+        if pct >= 90 {
+            grad.add_color_stop_rgb(0.0, 0.220, 0.741, 0.973); // #38BDF8
+            grad.add_color_stop_rgb(1.0, 0.961, 0.620, 0.043); // #F59E0B
+        } else {
+            grad.add_color_stop_rgb(0.0, 0.220, 0.741, 0.973); // #38BDF8
+            grad.add_color_stop_rgb(1.0, 0.388, 0.400, 0.945); // #6366F1
+        }
+        let _ = cr.set_source(&grad);
+        let _ = cr.fill();
+
+        // Crisp white tip knob
+        cr.new_sub_path();
+        cr.arc(track_x + fw - 1.5 * unit, cy, 4.6 * unit, 0.0, 2.0 * PI);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+        let _ = cr.fill();
+    }
+
+    // Percentage / Muted text on the right
+    let label = if muted {
+        "Muted".to_string()
+    } else {
+        format!("{pct}%")
+    };
+    let lbl_col = if muted {
+        (0.988, 0.647, 0.647, 0.95) // #FCA5A5
+    } else if pct >= 100 {
+        (0.992, 0.902, 0.541, 1.0) // #FDE68A
+    } else {
+        (1.0, 1.0, 1.0, 0.95)
+    };
+    text::draw_text_baseline(
+        cr,
+        &label,
+        track_x + track_w + 13.0 * unit,
+        cy + 4.6 * unit,
+        Some(56.0 * unit),
+        12.8 * unit,
+        true,
+        lbl_col,
+    );
+}
+
+/// Distinct category badges for Notification peek (Sholat/Prayer, ZapZap/WhatsApp, Chat, Focus, Mail, Calendar, System).
+fn draw_notification_badge(
+    cr: &Context,
+    bx: f64,
+    by: f64,
+    sz: f64,
+    unit: f64,
+    kind: NotificationKind,
+) {
+    let (r, g, b) = match kind {
+        NotificationKind::Prayer(FaithTradition::Islam) => (0.051, 0.580, 0.533), // #0D9488 Emerald-Teal
+        NotificationKind::Prayer(FaithTradition::Kristen | FaithTradition::Katolik) => {
+            (0.310, 0.275, 0.898) // #4F46E5 Indigo
+        }
+        NotificationKind::Prayer(FaithTradition::Hindu) => (0.851, 0.467, 0.024), // #D97706 Saffron
+        NotificationKind::Prayer(FaithTradition::Buddha) => (0.792, 0.541, 0.016), // #CA8A04 Gold
+        NotificationKind::Prayer(FaithTradition::Khonghucu) => (0.863, 0.149, 0.149), // #DC2626 Crimson
+        NotificationKind::WhatsApp => (0.145, 0.827, 0.400), // #25D366 WhatsApp / ZapZap
+        NotificationKind::Chat => (0.055, 0.647, 0.914),     // #0EA5E9 Sky Chat/TG
+        NotificationKind::Pomodoro => (0.976, 0.451, 0.086), // #F97316 Focus Orange
+        NotificationKind::Mail => (0.231, 0.510, 0.965),     // #3B82F6 Mail Blue
+        NotificationKind::Calendar => (0.576, 0.200, 0.918), // #9333EA Calendar Purple
+        NotificationKind::System => (0.388, 0.400, 0.945),   // #6366F1 System Indigo
+    };
+
+    draw_rounded_rect(cr, bx, by, sz, sz, 10.0 * unit);
+    cr.set_source_rgb(r, g, b);
+    let _ = cr.fill();
+
+    let cx = bx + sz * 0.5;
+    let cy = by + sz * 0.5;
+    cr.set_source_rgb(1.0, 1.0, 1.0);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+
+    match kind {
+        NotificationKind::Prayer(FaithTradition::Islam) => {
+            // Crescent moon + small 4-point star
+            let _ = cr.save();
+            cr.new_sub_path();
+            cr.arc(cx - 1.2 * unit, cy, 8.6 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.set_source_rgb(r, g, b);
+            cr.new_sub_path();
+            cr.arc(cx + 2.8 * unit, cy - 1.6 * unit, 7.2 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            // Star spark
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            let sx = cx + 5.6 * unit;
+            let sy = cy - 4.4 * unit;
+            let sr = 2.6 * unit;
+            cr.new_sub_path();
+            cr.move_to(sx, sy - sr);
+            cr.line_to(sx + sr * 0.35, sy - sr * 0.35);
+            cr.line_to(sx + sr, sy);
+            cr.line_to(sx + sr * 0.35, sy + sr * 0.35);
+            cr.line_to(sx, sy + sr);
+            cr.line_to(sx - sr * 0.35, sy + sr * 0.35);
+            cr.line_to(sx - sr, sy);
+            cr.line_to(sx - sr * 0.35, sy - sr * 0.35);
+            cr.close_path();
+            let _ = cr.fill();
+            let _ = cr.restore();
+        }
+        NotificationKind::Prayer(FaithTradition::Kristen | FaithTradition::Katolik) => {
+            cr.set_line_width(2.6 * unit);
+            cr.move_to(cx, cy - 8.5 * unit);
+            cr.line_to(cx, cy + 8.5 * unit);
+            let _ = cr.stroke();
+            cr.move_to(cx - 5.8 * unit, cy - 2.6 * unit);
+            cr.line_to(cx + 5.8 * unit, cy - 2.6 * unit);
+            let _ = cr.stroke();
+        }
+        NotificationKind::Prayer(FaithTradition::Hindu) => {
+            // Radiant Surya sun
+            cr.new_sub_path();
+            cr.arc(cx, cy, 4.6 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.set_line_width(1.8 * unit);
+            for i in 0..8 {
+                let a = (i as f64) * PI * 0.25;
+                cr.move_to(cx + a.cos() * 6.5 * unit, cy + a.sin() * 6.5 * unit);
+                cr.line_to(cx + a.cos() * 9.5 * unit, cy + a.sin() * 9.5 * unit);
+                let _ = cr.stroke();
+            }
+        }
+        NotificationKind::Prayer(FaithTradition::Buddha) => {
+            // Dharma wheel
+            cr.set_line_width(1.9 * unit);
+            cr.new_sub_path();
+            cr.arc(cx, cy, 7.8 * unit, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+            cr.new_sub_path();
+            cr.arc(cx, cy, 2.2 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.set_line_width(1.4 * unit);
+            for i in 0..8 {
+                let a = (i as f64) * PI * 0.25;
+                cr.move_to(cx, cy);
+                cr.line_to(cx + a.cos() * 7.8 * unit, cy + a.sin() * 7.8 * unit);
+                let _ = cr.stroke();
+            }
+        }
+        NotificationKind::Prayer(FaithTradition::Khonghucu) => {
+            // Diamond emblem
+            cr.set_line_width(2.0 * unit);
+            cr.new_sub_path();
+            cr.move_to(cx, cy - 8.5 * unit);
+            cr.line_to(cx + 8.5 * unit, cy);
+            cr.line_to(cx, cy + 8.5 * unit);
+            cr.line_to(cx - 8.5 * unit, cy);
+            cr.close_path();
+            let _ = cr.stroke();
+            cr.new_sub_path();
+            cr.arc(cx, cy, 2.6 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+        }
+        NotificationKind::WhatsApp => {
+            // Chat bubble glyph (WhatsApp / ZapZap)
+            cr.new_sub_path();
+            cr.arc(cx, cy - 1.0 * unit, 8.5 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+            cr.new_sub_path();
+            cr.move_to(cx - 6.5 * unit, cy + 4.0 * unit);
+            cr.line_to(cx - 8.0 * unit, cy + 9.0 * unit);
+            cr.line_to(cx - 2.0 * unit, cy + 6.5 * unit);
+            cr.close_path();
+            let _ = cr.fill();
+        }
+        NotificationKind::Chat => {
+            // Paper plane glyph (Telegram / Discord / IM)
+            cr.new_sub_path();
+            cr.move_to(cx - 8.5 * unit, cy + 0.5 * unit);
+            cr.line_to(cx + 8.5 * unit, cy - 7.5 * unit);
+            cr.line_to(cx + 4.0 * unit, cy + 8.5 * unit);
+            cr.line_to(cx - 0.8 * unit, cy + 3.0 * unit);
+            cr.close_path();
+            let _ = cr.fill();
+        }
+        NotificationKind::Pomodoro => {
+            // Stopwatch / Focus Timer glyph
+            cr.set_line_width(2.1 * unit);
+            cr.new_sub_path();
+            cr.arc(cx, cy + 1.2 * unit, 7.6 * unit, 0.0, 2.0 * PI);
+            let _ = cr.stroke();
+            cr.move_to(cx - 2.6 * unit, cy - 8.8 * unit);
+            cr.line_to(cx + 2.6 * unit, cy - 8.8 * unit);
+            let _ = cr.stroke();
+            cr.move_to(cx, cy + 1.2 * unit);
+            cr.line_to(cx, cy - 3.4 * unit);
+            let _ = cr.stroke();
+            cr.move_to(cx, cy + 1.2 * unit);
+            cr.line_to(cx + 3.8 * unit, cy + 3.0 * unit);
+            let _ = cr.stroke();
+        }
+        NotificationKind::Mail => {
+            // Envelope glyph
+            cr.set_line_width(1.9 * unit);
+            draw_rounded_rect(
+                cr,
+                cx - 8.5 * unit,
+                cy - 6.2 * unit,
+                17.0 * unit,
+                12.4 * unit,
+                2.2 * unit,
+            );
+            let _ = cr.stroke();
+            cr.move_to(cx - 8.0 * unit, cy - 5.2 * unit);
+            cr.line_to(cx, cy + 0.8 * unit);
+            cr.line_to(cx + 8.0 * unit, cy - 5.2 * unit);
+            let _ = cr.stroke();
+        }
+        NotificationKind::Calendar => {
+            // Calendar grid glyph
+            cr.set_line_width(1.9 * unit);
+            draw_rounded_rect(
+                cr,
+                cx - 8.0 * unit,
+                cy - 6.8 * unit,
+                16.0 * unit,
+                14.5 * unit,
+                2.5 * unit,
+            );
+            let _ = cr.stroke();
+            cr.move_to(cx - 8.0 * unit, cy - 2.0 * unit);
+            cr.line_to(cx + 8.0 * unit, cy - 2.0 * unit);
+            let _ = cr.stroke();
+            cr.move_to(cx - 4.0 * unit, cy - 9.0 * unit);
+            cr.line_to(cx - 4.0 * unit, cy - 5.5 * unit);
+            let _ = cr.stroke();
+            cr.move_to(cx + 4.0 * unit, cy - 9.0 * unit);
+            cr.line_to(cx + 4.0 * unit, cy - 5.5 * unit);
+            let _ = cr.stroke();
+        }
+        NotificationKind::System => {
+            // Notification bell glyph
+            cr.new_sub_path();
+            cr.arc(cx, cy - 1.5 * unit, 6.2 * unit, PI, 2.0 * PI);
+            cr.line_to(cx + 8.0 * unit, cy + 5.0 * unit);
+            cr.line_to(cx - 8.0 * unit, cy + 5.0 * unit);
+            cr.close_path();
+            let _ = cr.fill();
+            cr.new_sub_path();
+            cr.arc(cx, cy + 7.2 * unit, 2.1 * unit, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+        }
     }
 }
 
@@ -1538,6 +1931,71 @@ fn draw_state_08_lyrics_wide(
         (1.0, 1.0, 1.0, 0.52 * alpha),
     );
 
+    // Compact Lyrics Sync Calibration Nudge Pill: [ −0.2s | 0.0s | +0.2s ]
+    {
+        let px = x + 112.0 * unit;
+        let py = top_y + 84.0 * unit;
+        let pw = 152.0 * unit;
+        let ph = 20.0 * unit;
+        draw_rounded_rect(cr, px, py, pw, ph, 10.0 * unit);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10 * alpha);
+        let _ = cr.fill();
+        draw_rounded_rect(cr, px, py, pw, ph, 10.0 * unit);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha);
+        cr.set_line_width(0.8 * unit);
+        let _ = cr.stroke();
+
+        // Dividers
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14 * alpha);
+        cr.rectangle(px + 48.0 * unit, py + 4.0 * unit, 0.8 * unit, ph - 8.0 * unit);
+        cr.rectangle(px + 104.0 * unit, py + 4.0 * unit, 0.8 * unit, ph - 8.0 * unit);
+        let _ = cr.fill();
+
+        let off_s = live.lyrics_offset_ms as f64 / 1000.0;
+        let off_label = if live.lyrics_offset_ms == 0 {
+            "Sync 0s".to_string()
+        } else if live.lyrics_offset_ms > 0 {
+            format!("+{off_s:.1}s")
+        } else {
+            format!("{off_s:.1}s")
+        };
+        let off_col = if live.lyrics_offset_ms == 0 {
+            (1.0, 1.0, 1.0, 0.78 * alpha)
+        } else {
+            (0.490, 0.827, 0.988, 0.98 * alpha)
+        };
+        text::draw_text_baseline(
+            cr,
+            "−0.2s",
+            px + 8.5 * unit,
+            py + 13.8 * unit,
+            None,
+            9.6 * unit,
+            true,
+            (1.0, 1.0, 1.0, 0.85 * alpha),
+        );
+        text::draw_text_baseline(
+            cr,
+            &off_label,
+            px + 56.0 * unit,
+            py + 13.8 * unit,
+            Some(44.0 * unit),
+            9.5 * unit,
+            true,
+            off_col,
+        );
+        text::draw_text_baseline(
+            cr,
+            "+0.2s",
+            px + 112.0 * unit,
+            py + 13.8 * unit,
+            None,
+            9.6 * unit,
+            true,
+            (1.0, 1.0, 1.0, 0.85 * alpha),
+        );
+    }
+
     let pos_us = live.media.live_position_us();
     let dur_us = live.media.duration_us;
     let ratio = if dur_us > 0 {
@@ -1604,9 +2062,13 @@ fn draw_state_08_lyrics_wide(
 
     match live.lyrics {
         LyricsData::Synced(lines) if !lines.is_empty() => {
-            let pos_ms = (pos_us / 1000).max(0) as u64;
-            let active_idx = active_line_index(lines, pos_ms).unwrap_or(0);
-            let scroll = if live.lyrics_scroll_idx.is_finite() {
+            let pos_ms = live.media.lyrics_position_ms(live.lyrics_offset_ms);
+            let active_opt = active_line_index(lines, pos_ms);
+            let in_intro = active_opt.is_none();
+            let active_idx = active_opt.unwrap_or(0);
+            let scroll = if in_intro {
+                -0.65
+            } else if live.lyrics_scroll_idx.is_finite() {
                 live.lyrics_scroll_idx.clamp(0.0, (lines.len() - 1) as f64)
             } else {
                 active_idx as f64
@@ -1617,6 +2079,20 @@ fn draw_state_08_lyrics_wide(
             let base = scroll.floor() as isize;
             let base_font_sz = 16.0 * unit;
 
+            if in_intro {
+                text::draw_text_centered_y(
+                    cr,
+                    "♪  • • •",
+                    lx,
+                    center_y - 10.0 * unit,
+                    pane_w,
+                    1,
+                    15.0 * unit,
+                    true,
+                    (1.0, 1.0, 1.0, 0.62 * alpha),
+                );
+            }
+
             for offset in -2..=3 {
                 let i = base + offset;
                 if i < 0 || i as usize >= lines.len() {
@@ -1626,7 +2102,11 @@ fn draw_state_08_lyrics_wide(
                 let delta = i as f64 - scroll;
                 let dist = delta.abs();
                 let focus_raw = (1.0 - dist.min(1.0)).clamp(0.0, 1.0);
-                let focus = focus_raw * focus_raw * (3.0 - 2.0 * focus_raw);
+                let focus = if in_intro {
+                    0.0
+                } else {
+                    focus_raw * focus_raw * (3.0 - 2.0 * focus_raw)
+                };
                 let edge_fade = (1.0 - ((dist - 1.15).max(0.0) / 0.75)).clamp(0.0, 1.0);
                 let line_alpha = (0.28 + 0.72 * focus) * edge_fade * alpha;
                 if line_alpha <= 0.01 {
@@ -2047,6 +2527,7 @@ mod tests {
             album_art: None,
             lyrics: &sample_lyrics,
             lyrics_scroll_idx: 0.0,
+            lyrics_offset_ms: 0,
             clipboard: &[],
             copied_flash_idx: None,
             phase3: Phase3Data {
@@ -2191,6 +2672,7 @@ mod tests {
             bus_name: Some("spotify".into()),
             title: "Blue Horizon".into(),
             artist: "Summer Coast".into(),
+            album: String::new(),
             playing: true,
             duration_us: 214_000_000,
             position_us: 82_000_000,
@@ -2232,6 +2714,7 @@ mod tests {
             album_art: None,
             lyrics: &lyrics,
             lyrics_scroll_idx: 1.0,
+            lyrics_offset_ms: 0,
             clipboard: &[],
             copied_flash_idx: None,
             phase3: Phase3Data {
@@ -2442,6 +2925,7 @@ mod tests {
             bus_name: Some("spotify".into()),
             title: "夜に駆ける / 晴天".into(),
             artist: "YOASOBI · 周杰倫 · 아이유".into(),
+            album: String::new(),
             playing: true,
             duration_us: 260_000_000,
             position_us: 82_000_000,
@@ -2460,6 +2944,7 @@ mod tests {
             album_art: None,
             lyrics: &lyrics,
             lyrics_scroll_idx: 1.0,
+            lyrics_offset_ms: 0,
             clipboard: &[],
             copied_flash_idx: None,
             phase3: Phase3Data {
@@ -2536,5 +3021,229 @@ mod tests {
         }
         std::fs::write("/tmp/umi-v14-verify.ppm", ppm).expect("write ppm");
         assert!(std::path::Path::new("/tmp/umi-v14-verify.ppm").exists());
+    }
+
+    #[test]
+    fn renders_v15_volume_slim_lyrics_and_smart_notifs_to_png() {
+        use crate::domain::pomodoro::PomodoroEngine;
+        use crate::domain::prayer_calc::compute_today_schedule;
+        use crate::lyrics::LyricLine;
+        use crate::storage::WaterSummary;
+        use crate::sys::telemetry::WidgetTelemetry;
+
+        let cfg = UmiConfig::default();
+        let pomo = PomodoroEngine::new(cfg.focus.clone());
+        let prayer = compute_today_schedule(&cfg.prayer);
+        let water = WaterSummary::default();
+        let tel = WidgetTelemetry::default();
+        let today = chrono::Local::now().date_naive();
+
+        // Synthetic 64x64 sunset album cover surface
+        let art_surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).expect("art");
+        {
+            let acr = Context::new(&art_surf).expect("acr");
+            let g = LinearGradient::new(0.0, 0.0, 64.0, 64.0);
+            g.add_color_stop_rgb(0.0, 0.11, 0.31, 0.85);
+            g.add_color_stop_rgb(0.6, 0.98, 0.45, 0.09);
+            g.add_color_stop_rgb(1.0, 0.06, 0.09, 0.16);
+            let _ = acr.set_source(&g);
+            let _ = acr.paint();
+            acr.arc(38.0, 24.0, 10.0, 0.0, 2.0 * PI);
+            acr.set_source_rgb(0.99, 0.88, 0.28);
+            let _ = acr.fill();
+        }
+
+        let media = MediaSnapshot {
+            bus_name: Some("spotify".into()),
+            title: "夜に駆ける".into(),
+            artist: "YOASOBI".into(),
+            album: "THE BOOK".into(),
+            playing: true,
+            duration_us: 260_000_000,
+            position_us: 82_000_000,
+            position_synced_at: None,
+            art_path: None,
+        };
+        let lyrics = LyricsData::Synced(vec![
+            LyricLine {
+                time_ms: 74_000,
+                text: "騒がしい日々に笑えない君に".into(),
+            },
+            LyricLine {
+                time_ms: 80_000,
+                text: "夜に駆ける · 沈むように溶けてゆくように".into(),
+            },
+            LyricLine {
+                time_ms: 88_000,
+                text: "二人だけの空が広がる夜に".into(),
+            },
+        ]);
+
+        let live = LiveData {
+            battery_pct: 88,
+            media: &media,
+            album_art: Some(&art_surf),
+            lyrics: &lyrics,
+            lyrics_scroll_idx: 1.0,
+            lyrics_offset_ms: -400,
+            clipboard: &[],
+            copied_flash_idx: None,
+            phase3: Phase3Data {
+                pomodoro: &pomo,
+                prayer: &prayer,
+                water: &water,
+                shelf: &[],
+                shelf_drag_over: false,
+                tasks: &[],
+                todo_edit_mode: false,
+                todo_scroll: 0,
+                todo_selected_date: today,
+                todo_entry_open: false,
+                battery_pct: 88,
+                battery_charging: false,
+                widgets_cfg: &cfg.widgets,
+                telemetry: &tel,
+            },
+            phase4: Phase4Data {
+                translate_mode: false,
+                ai_loading: false,
+                ai_response: None,
+                ai_copied_flash: false,
+                quotas: &[],
+            },
+            ai_entry_visible: false,
+        };
+
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1140, 680).expect("surf");
+        let cr = Context::new(&surf).expect("cr");
+        cr.set_source_rgb(0.05, 0.07, 0.12);
+        let _ = cr.paint();
+
+        let items: Vec<(NotchState, f64, f64, f64, f64, i32)> = vec![
+            (NotchState::Volume { pct: 72, muted: false }, 20.0, 20.0, 420.0, 72.0, 72),
+            (NotchState::Volume { pct: 0, muted: true }, 460.0, 20.0, 420.0, 72.0, 72),
+            (NotchState::Lyrics, 20.0, 96.0, 720.0, 100.0, 205),
+            (
+                NotchState::Notification {
+                    app: "Prayer".into(),
+                    sender: "Waktu Maghrib (Surabaya)".into(),
+                    body: "Media dijeda otomatis · Selamat menunaikan ibadah.".into(),
+                    kind: NotificationKind::Prayer(FaithTradition::Islam),
+                },
+                20.0,
+                316.0,
+                460.0,
+                72.0,
+                105,
+            ),
+            (
+                NotchState::Notification {
+                    app: "ZapZap".into(),
+                    sender: "Budi Santoso".into(),
+                    body: "Otw kampus bro, bentar lagi nyampe!".into(),
+                    kind: NotificationKind::WhatsApp,
+                },
+                500.0,
+                316.0,
+                460.0,
+                72.0,
+                105,
+            ),
+            (
+                NotchState::Notification {
+                    app: "Telegram".into(),
+                    sender: "Andi".into(),
+                    body: "Cek repo barusan ya".into(),
+                    kind: NotificationKind::Chat,
+                },
+                20.0,
+                434.0,
+                460.0,
+                72.0,
+                105,
+            ),
+            (
+                NotchState::Notification {
+                    app: "Focus Timer".into(),
+                    sender: "Pomodoro".into(),
+                    body: "Focus session complete! Time for a short break.".into(),
+                    kind: NotificationKind::Pomodoro,
+                },
+                500.0,
+                434.0,
+                460.0,
+                72.0,
+                105,
+            ),
+            (
+                NotchState::Notification {
+                    app: "Thunderbird".into(),
+                    sender: "GitHub".into(),
+                    body: "Release v1.5.0 published successfully".into(),
+                    kind: NotificationKind::Mail,
+                },
+                20.0,
+                552.0,
+                460.0,
+                72.0,
+                105,
+            ),
+            (
+                NotchState::Notification {
+                    app: "System".into(),
+                    sender: "KDE Plasma".into(),
+                    body: "System updates ready to install".into(),
+                    kind: NotificationKind::System,
+                },
+                500.0,
+                552.0,
+                460.0,
+                72.0,
+                105,
+            ),
+        ];
+
+        for (st, px, py, cw, vol_pct, ch) in items {
+            let mut sm = StateMachine::new(cfg.pages.active.clone(), true);
+            let is_wide = st == NotchState::Lyrics;
+            sm.current = st;
+            let geom = sm.current.tier(false).geometry();
+            let mut spring = NotchSpring::new(
+                geom.width_dp,
+                geom.height_dp,
+                geom.bottom_radius_dp,
+                geom.ear_radius_dp,
+            );
+            if is_wide {
+                spring.expanded_mix.value = 1.0;
+            }
+            let sub = cairo::ImageSurface::create(cairo::Format::ARgb32, cw as i32, ch).expect("sub");
+            let sub_cr = Context::new(&sub).expect("sub_cr");
+            let mut frame = RenderFrame::from_state(cw, ch as f64, &spring, 1.3, 1.2, false, false);
+            frame.volume_anim_pct = vol_pct;
+            frame.volume_event_age_sec = 0.08;
+            draw_notch(&sub_cr, &frame, &sm, &cfg, &live);
+            let _ = cr.set_source_surface(&sub, px, py);
+            let _ = cr.paint();
+        }
+        drop(cr);
+
+        let mut s_mut = surf;
+        let w = s_mut.width() as usize;
+        let h = s_mut.height() as usize;
+        let stride = s_mut.stride() as usize;
+        let data = s_mut.data().expect("surface data");
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        ppm.reserve(w * h * 3);
+        for row in 0..h {
+            for col in 0..w {
+                let off = row * stride + col * 4;
+                ppm.push(data[off + 2]);
+                ppm.push(data[off + 1]);
+                ppm.push(data[off]);
+            }
+        }
+        std::fs::write("/tmp/umi-v15-verify.ppm", ppm).expect("write ppm");
+        assert!(std::path::Path::new("/tmp/umi-v15-verify.ppm").exists());
     }
 }

@@ -107,6 +107,9 @@ pub struct GeneralConfig {
     pub minimal_notch_mode: bool,
     pub show_header_clock: bool,
     pub hide_in_fullscreen: bool,
+    pub volume_hud: bool,
+    /// Manual lyrics timing calibration in milliseconds (-5000..=5000). Negative delays lyrics, positive advances them.
+    pub lyrics_offset_ms: i32,
 }
 
 impl Default for GeneralConfig {
@@ -117,6 +120,8 @@ impl Default for GeneralConfig {
             minimal_notch_mode: false,
             show_header_clock: true,
             hide_in_fullscreen: true,
+            volume_hud: true,
+            lyrics_offset_ms: 0,
         }
     }
 }

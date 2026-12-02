@@ -602,6 +602,18 @@ fn build_screen_general(ctx: &SettingsCtx, select_tab: Rc<dyn Fn(&str)>) -> GtkB
     ));
     toggles.append(&make_sep());
 
+    let c6 = ctx.clone();
+    toggles.append(&make_toggle_row(
+        "Volume HUD Animation in Notch",
+        "Show slim animated speaker & volume bar inside the notch when system volume or mute changes",
+        cfg_init.general.volume_hud,
+        move |v| {
+            c6.cfg.borrow_mut().general.volume_hud = v;
+            c6.commit();
+        },
+    ));
+    toggles.append(&make_sep());
+
     // Multi-monitor display selector
     {
         let mut connectors: Vec<Option<String>> = vec![None];

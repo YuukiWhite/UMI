@@ -2,9 +2,9 @@ use crate::ai::{AiRequest, AiResponse};
 use crate::config::{self, AiConfig, NotchPageId, UmiConfig, WidgetKind};
 use crate::domain::pomodoro::PomodoroEngine;
 use crate::domain::prayer_calc::{compute_today_schedule, PrayerSchedule};
-use crate::lyrics::active_line_index;
+use crate::lyrics::{active_line_index, sanitize_track};
 use crate::quota::QuotaSnapshot;
-use crate::state::machine::{NotchState, StateMachine};
+use crate::state::machine::{NotchState, NotificationKind, StateMachine};
 use crate::state::spring::NotchSpring;
 use crate::state::{AppEvent, ClipboardEntry, LyricsData, MediaCommand, MediaSnapshot};
 use crate::storage::{LocalDb, ShelfItem, TaskItem, WaterSummary};
@@ -67,6 +67,8 @@ struct NotchRuntime {
     ear_mix: f64,
     glass_mix: f64,
     mascot_happy_boost: f64,
+    volume_anim_pct: f64,
+    volume_last_event_at: Instant,
     pending_expand: Option<glib::SourceId>,
     pending_collapse: Option<glib::SourceId>,
     pending_peek_dismiss: Option<glib::SourceId>,
@@ -358,6 +360,8 @@ pub fn build_notch_window(
         ear_mix: init_ear_mix,
         glass_mix: init_glass_mix,
         mascot_happy_boost: 0.0,
+        volume_anim_pct: 50.0,
+        volume_last_event_at: Instant::now() - Duration::from_secs(10),
         pending_expand: None,
         pending_collapse: None,
         pending_peek_dismiss: None,
@@ -490,6 +494,8 @@ pub fn build_notch_window(
             frame.glass_mix = state.glass_mix;
             frame.has_style_anim = true;
             frame.mascot_happy_boost = state.mascot_happy_boost;
+            frame.volume_anim_pct = state.volume_anim_pct;
+            frame.volume_event_age_sec = state.volume_last_event_at.elapsed().as_secs_f64();
             let ai_vis = ai_weak
                 .upgrade()
                 .map(|e| WidgetExt::is_visible(&e))
@@ -500,6 +506,7 @@ pub fn build_notch_window(
                 album_art: state.album_art.as_ref(),
                 lyrics: &state.lyrics,
                 lyrics_scroll_idx: state.lyrics_scroll_idx,
+                lyrics_offset_ms: state.config.general.lyrics_offset_ms,
                 clipboard: &state.clipboard,
                 copied_flash_idx: state.copied_flash_idx,
                 phase3: Phase3Data {
@@ -558,6 +565,7 @@ pub fn build_notch_window(
                         app: "Focus Timer".into(),
                         sender: "Pomodoro".into(),
                         body: msg,
+                        kind: NotificationKind::Pomodoro,
                     });
                     if st.sm.current.is_peek() {
                         schedule_peek_dismiss(&rt, &mut st, &win_weak, &ai_weak);
@@ -579,10 +587,13 @@ pub fn build_notch_window(
                         let _ = st.media_cmd_tx.try_send(MediaCommand::PlayPause);
                     }
                     let city = st.config.prayer.city.clone();
+                    let faith = st.config.prayer.faith;
+                    let (app_hdr, _) = faith.notch_header();
                     st.sm.enqueue_peek(NotchState::Notification {
-                        app: "Prayer".into(),
+                        app: app_hdr.into(),
                         sender: format!("Waktu {} ({city})", hit.name),
                         body: "Media dijeda otomatis · Selamat menunaikan ibadah.".into(),
+                        kind: NotificationKind::Prayer(faith),
                     });
                     if st.sm.current.is_peek() {
                         schedule_peek_dismiss(&rt, &mut st, &win_weak, &ai_weak);
@@ -617,7 +628,7 @@ pub fn build_notch_window(
             let mut lyrics_moving = false;
             if let LyricsData::Synced(ref lines) = st.lyrics {
                 if !lines.is_empty() {
-                    let pos_ms = (st.media.live_position_us() / 1000).max(0) as u64;
+                    let pos_ms = st.media.lyrics_position_ms(st.config.general.lyrics_offset_ms);
                     let target = active_line_index(lines, pos_ms).unwrap_or(0) as f64;
                     let diff = target - st.lyrics_scroll_idx;
                     if diff.abs() > 6.0 {
@@ -743,6 +754,21 @@ pub fn build_notch_window(
                 }
             }
 
+            let mut volume_moving = false;
+            if let NotchState::Volume { pct, muted } = st.sm.current {
+                let target_vol = if muted { 0.0 } else { pct as f64 };
+                let vk = 1.0 - (-22.0 * dt).exp();
+                if (st.volume_anim_pct - target_vol).abs() > 0.15 {
+                    st.volume_anim_pct += (target_vol - st.volume_anim_pct) * vk;
+                    volume_moving = true;
+                } else {
+                    st.volume_anim_pct = target_vol;
+                }
+                if st.volume_last_event_at.elapsed().as_secs_f64() < 1.65 {
+                    volume_moving = true;
+                }
+            }
+
             let elapsed = st.start_instant.elapsed().as_secs_f64();
             let mascot_anim = st.sm.current == NotchState::Resting
                 && mascot_needs_redraw(elapsed, st.mascot_happy_boost);
@@ -750,11 +776,14 @@ pub fn build_notch_window(
                 || dots_moving
                 || color_moving
                 || style_moving
+                || volume_moving
                 || st.pomodoro.running
                 || st.ai_loading
                 || (st.media.playing
-                    && (matches!(st.sm.current, NotchState::Closed | NotchState::Music | NotchState::Lyrics)
-                        || st.sm.current.is_expanded_or_wide()))
+                    && (matches!(
+                        st.sm.current,
+                        NotchState::Closed | NotchState::Music | NotchState::Lyrics
+                    ) || st.sm.current.is_expanded_or_wide()))
                 || st.sm.current.is_expanded_or_wide();
 
             if spring_moving || was_active || mascot_anim || needs_live_redraw {
@@ -1058,8 +1087,22 @@ pub fn build_notch_window(
                         let _ = st.media_cmd_tx.try_send(MediaCommand::SeekRatio(ratio));
                         handled = true;
                     } else if wide {
-                        if let LyricsData::Synced(ref lines) = st.lyrics {
-                            let pos_ms = (st.media.live_position_us() / 1000).max(0) as u64;
+                        if zones.lyric_nudge_slower.map(|r| r.contains(cx, cy)).unwrap_or(false) {
+                            st.config.general.lyrics_offset_ms =
+                                (st.config.general.lyrics_offset_ms - 200).clamp(-5000, 5000);
+                            let _ = config::save(&st.config);
+                            handled = true;
+                        } else if zones.lyric_nudge_reset.map(|r| r.contains(cx, cy)).unwrap_or(false) {
+                            st.config.general.lyrics_offset_ms = 0;
+                            let _ = config::save(&st.config);
+                            handled = true;
+                        } else if zones.lyric_nudge_faster.map(|r| r.contains(cx, cy)).unwrap_or(false) {
+                            st.config.general.lyrics_offset_ms =
+                                (st.config.general.lyrics_offset_ms + 200).clamp(-5000, 5000);
+                            let _ = config::save(&st.config);
+                            handled = true;
+                        } else if let LyricsData::Synced(ref lines) = st.lyrics {
+                            let pos_ms = st.media.lyrics_position_ms(st.config.general.lyrics_offset_ms);
                             if let Some(idx) = active_line_index(lines, pos_ms) {
                                 if zones.lyric_prev_line.map(|r| r.contains(cx, cy)).unwrap_or(false) {
                                     if let Some(target) = idx.checked_sub(1).and_then(|i| lines.get(i)) {
@@ -1730,23 +1773,59 @@ pub fn build_notch_window(
                         });
                         triggered_peek = st.sm.current.is_peek();
                     }
-                    AppEvent::NotificationReceived { app, sender, body } => {
-                        st.sm.enqueue_peek(NotchState::Notification { app, sender, body });
+                    AppEvent::NotificationReceived {
+                        app,
+                        sender,
+                        body,
+                        kind,
+                    } => {
+                        st.sm.enqueue_peek(NotchState::Notification {
+                            app,
+                            sender,
+                            body,
+                            kind,
+                        });
                         triggered_peek = st.sm.current.is_peek();
+                    }
+                    AppEvent::VolumeChanged { pct, muted } => {
+                        if st.config.general.volume_hud && st.sm.show_volume_hud(pct, muted) {
+                            st.volume_last_event_at = Instant::now();
+                            triggered_peek = true;
+                        }
                     }
                     AppEvent::MediaUpdated(media) => {
                         let playing = media.playing;
+                        let next_key = sanitize_track(&media.artist, &media.title).cache_key;
+                        if next_key != st.lyrics_track_key {
+                            st.lyrics_track_key = next_key;
+                            st.lyrics = if media.has_track() {
+                                LyricsData::Loading
+                            } else {
+                                LyricsData::Idle
+                            };
+                            st.lyrics_scroll_idx = 0.0;
+                            st.lyrics_scroll_vel = 0.0;
+                        }
                         st.media = media;
                         st.refresh_album_art();
                         st.sm.set_media_playing(playing);
                     }
                     AppEvent::LyricsUpdated { track_key, data } => {
-                        if st.lyrics_track_key != track_key {
-                            st.lyrics_track_key = track_key;
-                            st.lyrics_scroll_idx = 0.0;
-                            st.lyrics_scroll_vel = 0.0;
+                        // Reject stale async lyrics responses from previously skipped songs
+                        let active_key =
+                            sanitize_track(&st.media.artist, &st.media.title).cache_key;
+                        if !active_key.is_empty() && track_key != active_key {
+                            tracing::debug!(
+                                "Ignoring stale lyrics for '{track_key}' (active track is '{active_key}')"
+                            );
+                        } else {
+                            if st.lyrics_track_key != track_key {
+                                st.lyrics_track_key = track_key;
+                                st.lyrics_scroll_idx = 0.0;
+                                st.lyrics_scroll_vel = 0.0;
+                            }
+                            st.lyrics = data;
                         }
-                        st.lyrics = data;
                     }
                     AppEvent::ClipboardUpdated(entries) => {
                         st.clipboard = entries;
@@ -1923,7 +2002,12 @@ fn schedule_peek_dismiss(
     let rt_cb = Rc::clone(rt);
     let win_cb = win_weak.clone();
     let ai_cb = ai_weak.clone();
-    let id = glib::timeout_add_local_once(Duration::from_millis(4200), move || {
+    let dismiss_ms = if matches!(st.sm.current, NotchState::Volume { .. }) {
+        1600
+    } else {
+        4200
+    };
+    let id = glib::timeout_add_local_once(Duration::from_millis(dismiss_ms), move || {
         let mut st = rt_cb.borrow_mut();
         st.pending_peek_dismiss = None;
         if st.sm.current.is_peek() {
