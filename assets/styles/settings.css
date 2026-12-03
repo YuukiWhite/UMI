@@ -432,3 +432,35 @@ button.umi-slot-btn.active-right {
     color: #FFFFFF;
     font-weight: 700;
 }
+
+/* Notch Pages Live Floating Card Drag-and-Drop */
+.umi-card-draggable {
+    transition: border-color 140ms ease, background-color 140ms ease, opacity 140ms ease;
+}
+
+.umi-card-draggable:hover {
+    background-color: #111629;
+    border-color: rgba(125, 211, 252, 0.28);
+}
+
+.umi-card-placeholder {
+    background-color: rgba(56, 189, 248, 0.05);
+    border: 1.5px dashed rgba(56, 189, 248, 0.48);
+    opacity: 0.32;
+}
+
+.umi-card-floating {
+    background-color: #141C33;
+    border: 1.5px solid rgba(56, 189, 248, 0.78);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(56, 189, 248, 0.22);
+}
+
+.umi-drag-badge {
+    background-color: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.38);
+    border-radius: 999px;
+    padding: 2px 9px;
+    color: #7DD3FC;
+    font-size: 10px;
+    font-weight: 700;
+}

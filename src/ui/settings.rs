@@ -14,8 +14,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DrawingArea,
-    DropDown, Entry, HeaderBar, Label, Orientation, PasswordEntry, Scale, ScrolledWindow,
-    Separator, Stack, StackTransitionType, StringList, Switch,
+    DropDown, Entry, GestureDrag, HeaderBar, Label, Orientation, Overlay, PasswordEntry, PickFlags,
+    Scale, ScrolledWindow, Separator, Stack, StackTransitionType, StringList, Switch,
 };
 use std::cell::RefCell;
 use std::f64::consts::PI;
@@ -977,26 +977,149 @@ fn build_screen_appearance(ctx: &SettingsCtx) -> GtkBox {
     page
 }
 
+/// Build the crisp 6-dot drag grip widget used on Notch Page cards.
+fn make_drag_grip(active: bool) -> DrawingArea {
+    let grip = DrawingArea::new();
+    grip.set_content_width(12);
+    grip.set_content_height(18);
+    grip.set_valign(Align::Center);
+    grip.add_css_class("umi-drag-grip");
+    grip.set_draw_func(move |_, cr, w, h| {
+        let alpha = if active { 0.46 } else { 0.14 };
+        cr.set_source_rgba(0.92, 0.94, 0.98, alpha);
+        let cx0 = w as f64 * 0.30;
+        let cx1 = w as f64 * 0.72;
+        for row in 0..3 {
+            let cy = h as f64 * (0.22 + row as f64 * 0.28);
+            for cx in [cx0, cx1] {
+                cr.new_sub_path();
+                cr.arc(cx, cy, 1.35, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+            }
+        }
+    });
+    grip
+}
+
+/// Build a lifted floating card preview shown under the pointer while dragging a Notch Page row.
+fn make_floating_page_card(pid: NotchPageId, pos_idx: usize) -> (GtkBox, Label) {
+    let (_, title, sub, hex) = ALL_PAGES
+        .iter()
+        .find(|(p, _, _, _)| *p == pid)
+        .copied()
+        .unwrap_or((pid, pid.title(), "", "#38BDF8"));
+
+    let card = GtkBox::new(Orientation::Horizontal, 10);
+    card.add_css_class("umi-card");
+    card.add_css_class("umi-card-floating");
+    card.set_valign(Align::Start);
+    card.set_halign(Align::Fill);
+    card.set_can_target(false);
+
+    let grip = make_drag_grip(true);
+    let idx_lbl = Label::new(Some(&format!("{}.", pos_idx + 1)));
+    idx_lbl.add_css_class("umi-row-sub");
+    idx_lbl.set_width_request(18);
+
+    let dot = DrawingArea::new();
+    dot.set_content_width(10);
+    dot.set_content_height(10);
+    dot.set_valign(Align::Center);
+    let hex_s = hex.to_string();
+    dot.set_draw_func(move |_, cr, w, h| {
+        let (r, g, b) = parse_hex(&hex_s);
+        cr.arc(w as f64 * 0.5, h as f64 * 0.5, 4.5, 0.0, 2.0 * PI);
+        cr.set_source_rgb(r, g, b);
+        let _ = cr.fill();
+    });
+
+    let txt_col = GtkBox::new(Orientation::Vertical, 2);
+    txt_col.set_hexpand(true);
+    let t = Label::new(Some(title));
+    t.add_css_class("umi-row-title");
+    t.set_xalign(0.0);
+    let s = Label::new(Some(sub));
+    s.add_css_class("umi-row-sub");
+    s.set_xalign(0.0);
+    txt_col.append(&t);
+    txt_col.append(&s);
+
+    let badge = Label::new(Some("Dragging"));
+    badge.add_css_class("umi-drag-badge");
+    badge.set_valign(Align::Center);
+
+    card.append(&grip);
+    card.append(&idx_lbl);
+    card.append(&dot);
+    card.append(&txt_col);
+    card.append(&badge);
+    (card, idx_lbl)
+}
+
+/// Check whether a picked child inside a row belongs to an interactive Button or Switch.
+fn picked_interactive_control(list_box: &GtkBox, x: f64, y: f64) -> bool {
+    let mut cur = list_box.pick(x, y, PickFlags::DEFAULT);
+    while let Some(w) = cur {
+        if w.is::<Button>() || w.is::<Switch>() {
+            return true;
+        }
+        if w == *list_box.upcast_ref::<gtk4::Widget>() {
+            break;
+        }
+        cur = w.parent();
+    }
+    false
+}
+
+/// Swap adjacent element at `idx` toward `new_idx` (one step up or down). Returns true if swapped.
+fn swap_active_page_step(active: &mut [NotchPageId], idx: usize, new_idx: usize) -> bool {
+    if idx != new_idx && idx < active.len() && new_idx < active.len() {
+        active.swap(idx, new_idx);
+        true
+    } else {
+        false
+    }
+}
+
+struct ActiveCardDrag {
+    current_idx: usize,
+    start_y: f64,
+    grab_offset_y: f64,
+    row_h: f64,
+    started: bool,
+    changed: bool,
+    floating: Option<(GtkBox, Label)>,
+}
+
 /// Screen 3 · Notch Pages & Order
 fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
     let page = GtkBox::new(Orientation::Vertical, 12);
     page.append(&page_header(
         "Notch Pages & Order",
-        "Enable, disable, and reorder the interactive pages inside your notch.",
+        "Drag cards up or down to reorder live, or toggle interactive pages inside your notch.",
     ));
 
+    let list_overlay = Overlay::new();
     let list_box = GtkBox::new(Orientation::Vertical, 8);
+    list_overlay.set_child(Some(&list_box));
+
     let list_ref = Rc::new(list_box.clone());
+    // Active draggable row tuples: (page_id, card_box, index_label)
+    let active_rows: Rc<RefCell<Vec<(NotchPageId, GtkBox, Label)>>> =
+        Rc::new(RefCell::new(Vec::new()));
 
     let rebuild: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let rebuild_inner: Rc<dyn Fn()> = {
         let ctx = ctx.clone();
         let list_ref = Rc::clone(&list_ref);
+        let active_rows = Rc::clone(&active_rows);
         let rebuild_weak = Rc::clone(&rebuild);
         Rc::new(move || {
             while let Some(child) = list_ref.first_child() {
                 list_ref.remove(&child);
             }
+            active_rows.borrow_mut().clear();
+
             let active = ctx.cfg.borrow().pages.active.clone();
 
             // Ordered display: active pages first (in user order), then disabled pages
@@ -1018,6 +1141,14 @@ fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
                 let card = GtkBox::new(Orientation::Horizontal, 10);
                 card.add_css_class("umi-card");
                 card.set_valign(Align::Center);
+
+                let grip = make_drag_grip(is_on);
+                if is_on {
+                    card.add_css_class("umi-card-draggable");
+                    if let Some(cursor) = gdk::Cursor::from_name("grab", None) {
+                        card.set_cursor(Some(&cursor));
+                    }
+                }
 
                 // Colored module dot
                 let dot = DrawingArea::new();
@@ -1043,10 +1174,13 @@ fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
                 txt_col.append(&t);
                 txt_col.append(&s);
 
-                // Reorder up / down buttons for active pages
+                // Reorder up / down buttons for active pages (accessible fallback alongside card drag)
                 let up_btn = Button::with_label("↑");
                 up_btn.add_css_class("umi-seg-btn");
                 up_btn.set_sensitive(is_on && active_pos.unwrap_or(0) > 0);
+                if let Some(cursor) = gdk::Cursor::from_name("pointer", None) {
+                    up_btn.set_cursor(Some(&cursor));
+                }
                 {
                     let c = ctx.clone();
                     let rb = Rc::clone(&rebuild_weak);
@@ -1071,6 +1205,9 @@ fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
                 dn_btn.set_sensitive(
                     is_on && active_pos.map(|i| i + 1 < active.len()).unwrap_or(false),
                 );
+                if let Some(cursor) = gdk::Cursor::from_name("pointer", None) {
+                    dn_btn.set_cursor(Some(&cursor));
+                }
                 {
                     let c = ctx.clone();
                     let rb = Rc::clone(&rebuild_weak);
@@ -1093,6 +1230,9 @@ fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
                 let sw = Switch::new();
                 sw.set_active(is_on);
                 sw.set_valign(Align::Center);
+                if let Some(cursor) = gdk::Cursor::from_name("pointer", None) {
+                    sw.set_cursor(Some(&cursor));
+                }
                 {
                     let c = ctx.clone();
                     let rb = Rc::clone(&rebuild_weak);
@@ -1127,6 +1267,7 @@ fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
                 idx_lbl.add_css_class("umi-row-sub");
                 idx_lbl.set_width_request(18);
 
+                card.append(&grip);
                 card.append(&idx_lbl);
                 card.append(&dot);
                 card.append(&txt_col);
@@ -1134,16 +1275,187 @@ fn build_screen_pages(ctx: &SettingsCtx) -> GtkBox {
                 card.append(&dn_btn);
                 card.append(&sw);
                 list_ref.append(&card);
+
+                if is_on {
+                    active_rows.borrow_mut().push((pid, card, idx_lbl));
+                }
             }
         })
     };
     *rebuild.borrow_mut() = Some(Rc::clone(&rebuild_inner));
     rebuild_inner();
 
-    page.append(&list_box);
+    // Live Kanban-style Floating Card Drag Gesture on the list container
+    {
+        let drag_gesture = GestureDrag::new();
+        drag_gesture.set_button(1);
+        let drag_state: Rc<RefCell<Option<ActiveCardDrag>>> = Rc::new(RefCell::new(None));
+
+        {
+            let list_b = list_box.clone();
+            let rows_rc = Rc::clone(&active_rows);
+            let st_rc = Rc::clone(&drag_state);
+            drag_gesture.connect_drag_begin(move |_, start_x, start_y| {
+                if picked_interactive_control(&list_b, start_x, start_y) {
+                    *st_rc.borrow_mut() = None;
+                    return;
+                }
+                let rows = rows_rc.borrow();
+                for (i, (_, card, _)) in rows.iter().enumerate() {
+                    if let Some(bounds) = card.compute_bounds(&list_b) {
+                        let top = bounds.y() as f64;
+                        let h = bounds.height() as f64;
+                        if start_y >= top && start_y <= top + h {
+                            *st_rc.borrow_mut() = Some(ActiveCardDrag {
+                                current_idx: i,
+                                start_y,
+                                grab_offset_y: (start_y - top).clamp(0.0, h),
+                                row_h: h.max(48.0),
+                                started: false,
+                                changed: false,
+                                floating: None,
+                            });
+                            return;
+                        }
+                    }
+                }
+                *st_rc.borrow_mut() = None;
+            });
+        }
+
+        {
+            let list_b = list_box.clone();
+            let ov = list_overlay.clone();
+            let rows_rc = Rc::clone(&active_rows);
+            let st_rc = Rc::clone(&drag_state);
+            let c = ctx.clone();
+            drag_gesture.connect_drag_update(move |_, _offset_x, offset_y| {
+                let mut st_guard = st_rc.borrow_mut();
+                let Some(ref mut st) = *st_guard else {
+                    return;
+                };
+                if !st.started {
+                    if offset_y.abs() < 4.0 {
+                        return;
+                    }
+                    st.started = true;
+                    let rows = rows_rc.borrow();
+                    if let Some((pid, card, _)) = rows.get(st.current_idx) {
+                        let (fl_card, fl_idx) = make_floating_page_card(*pid, st.current_idx);
+                        ov.add_overlay(&fl_card);
+                        card.add_css_class("umi-card-placeholder");
+                        st.floating = Some((fl_card, fl_idx));
+                        if let Some(cur) = gdk::Cursor::from_name("grabbing", None) {
+                            list_b.set_cursor(Some(&cur));
+                        }
+                    }
+                }
+
+                let max_y = (list_b.height() as f64 - st.row_h).max(0.0);
+                let float_y = (st.start_y + offset_y - st.grab_offset_y).clamp(0.0, max_y);
+                if let Some((ref fl_card, _)) = st.floating {
+                    fl_card.set_margin_top(float_y.round() as i32);
+                }
+
+                let float_center = float_y + st.row_h * 0.5;
+                let row_pitch = (st.row_h + 8.0).max(48.0);
+                let mut rows = rows_rc.borrow_mut();
+                if rows.is_empty() {
+                    return;
+                }
+                let target_idx = ((float_center / row_pitch).floor() as isize)
+                    .clamp(0, (rows.len() - 1) as isize) as usize;
+
+                // Live-shift card UP step-by-step (jitter-free, independent of async GTK layout pass)
+                while st.current_idx > target_idx {
+                    let prev_idx = st.current_idx - 1;
+                    let moved_card = rows[st.current_idx].1.clone();
+                    let anchor_before = prev_idx
+                        .checked_sub(1)
+                        .and_then(|k| rows.get(k))
+                        .map(|(_, w, _)| w.clone());
+                    list_b.reorder_child_after(&moved_card, anchor_before.as_ref());
+                    rows.swap(st.current_idx, prev_idx);
+                    rows[prev_idx].2.set_text(&format!("{}.", prev_idx + 1));
+                    rows[st.current_idx]
+                        .2
+                        .set_text(&format!("{}.", st.current_idx + 1));
+                    {
+                        let mut cfg = c.cfg.borrow_mut();
+                        swap_active_page_step(&mut cfg.pages.active, st.current_idx, prev_idx);
+                    }
+                    st.current_idx = prev_idx;
+                    st.changed = true;
+                    if let Some((_, ref fl_idx)) = st.floating {
+                        fl_idx.set_text(&format!("{}.", st.current_idx + 1));
+                    }
+                }
+
+                // Live-shift card DOWN step-by-step
+                while st.current_idx < target_idx {
+                    let next_idx = st.current_idx + 1;
+                    let moved_card = rows[st.current_idx].1.clone();
+                    let next_card = rows[next_idx].1.clone();
+                    list_b.reorder_child_after(&moved_card, Some(&next_card));
+                    rows.swap(st.current_idx, next_idx);
+                    rows[st.current_idx]
+                        .2
+                        .set_text(&format!("{}.", st.current_idx + 1));
+                    rows[next_idx].2.set_text(&format!("{}.", next_idx + 1));
+                    {
+                        let mut cfg = c.cfg.borrow_mut();
+                        swap_active_page_step(&mut cfg.pages.active, st.current_idx, next_idx);
+                    }
+                    st.current_idx = next_idx;
+                    st.changed = true;
+                    if let Some((_, ref fl_idx)) = st.floating {
+                        fl_idx.set_text(&format!("{}.", st.current_idx + 1));
+                    }
+                }
+            });
+        }
+
+        {
+            let list_b = list_box.clone();
+            let ov = list_overlay.clone();
+            let rows_rc = Rc::clone(&active_rows);
+            let st_rc = Rc::clone(&drag_state);
+            let c = ctx.clone();
+            let rb = Rc::clone(&rebuild);
+            drag_gesture.connect_drag_end(move |_, _, _| {
+                let finished = st_rc.borrow_mut().take();
+                let Some(st) = finished else {
+                    return;
+                };
+                if let Some((fl_card, _)) = st.floating {
+                    ov.remove_overlay(&fl_card);
+                }
+                if let Some((_, card, _)) = rows_rc.borrow().get(st.current_idx) {
+                    card.remove_css_class("umi-card-placeholder");
+                }
+                list_b.set_cursor(None::<&gdk::Cursor>);
+
+                if st.changed {
+                    c.commit();
+                    let rb_idle = Rc::clone(&rb);
+                    glib::idle_add_local_once(move || {
+                        if let Some(f) = rb_idle.borrow().as_ref() {
+                            f();
+                        }
+                    });
+                }
+            });
+        }
+
+        list_box.add_controller(drag_gesture);
+    }
+
+    page.append(&list_overlay);
 
     let footer = GtkBox::new(Orientation::Horizontal, 8);
-    let hint = Label::new(Some("Use ↑ / ↓ to reorder swipe & dot order inside the notch"));
+    let hint = Label::new(Some(
+        "Drag cards up/down to reorder live (or use ↑ / ↓) for swipe & dot order in the notch",
+    ));
     hint.add_css_class("umi-row-sub");
     hint.set_hexpand(true);
     hint.set_xalign(0.0);
@@ -2826,4 +3138,41 @@ fn load_settings_css() {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swaps_active_pages_step_up_and_down() {
+        let mut active = vec![
+            NotchPageId::Music,
+            NotchPageId::Focus,
+            NotchPageId::Prayer,
+            NotchPageId::Water,
+        ];
+        assert!(swap_active_page_step(&mut active, 2, 1));
+        assert_eq!(
+            active,
+            vec![
+                NotchPageId::Music,
+                NotchPageId::Prayer,
+                NotchPageId::Focus,
+                NotchPageId::Water,
+            ]
+        );
+        assert!(swap_active_page_step(&mut active, 1, 2));
+        assert_eq!(
+            active,
+            vec![
+                NotchPageId::Music,
+                NotchPageId::Focus,
+                NotchPageId::Prayer,
+                NotchPageId::Water,
+            ]
+        );
+        assert!(!swap_active_page_step(&mut active, 1, 1));
+        assert!(!swap_active_page_step(&mut active, 3, 9));
+    }
 }
