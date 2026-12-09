@@ -47,10 +47,13 @@ impl MediaSnapshot {
         }
     }
 
-    /// Playback position in ms adjusted by user's lyrics sync calibration offset.
+    /// Playback position in ms adjusted by user's lyrics sync calibration offset
+    /// plus a 140ms visual anticipation lead while playing so the scroll spring lands
+    /// on center focus right as the vocal line begins.
     pub fn lyrics_position_ms(&self, offset_ms: i32) -> u64 {
         let pos_ms = self.live_position_us() / 1000;
-        (pos_ms + offset_ms as i64).max(0) as u64
+        let lead_ms: i64 = if self.playing { 140 } else { 0 };
+        (pos_ms + lead_ms + offset_ms as i64).max(0) as u64
     }
 }
 

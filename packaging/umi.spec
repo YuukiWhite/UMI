@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           umi
-Version:        1.5.1
+Version:        1.5.2
 Release:        1%{?dist}
 Summary:        UMI — Ambient Dynamic Island Companion for KDE Plasma Wayland
 License:        MIT

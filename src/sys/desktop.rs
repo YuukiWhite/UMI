@@ -43,9 +43,14 @@ fn desktop_entry_contents(exec: &str, autostart: bool) -> String {
     s
 }
 
+fn is_cargo_dev_binary(exec: &str) -> bool {
+    exec.contains("/target/debug/") || exec.contains("/target/release/")
+}
+
 /// Install `~/.local/share/applications/org.umi.Notch.desktop` and hicolor SVG icon
 /// so KDE Plasma portals (GlobalShortcuts, Screenshot) and Kickoff recognize UMI by name & icon.
-/// Skipped when running inside an AppImage so managers like Gear Lever own the launcher cleanly.
+/// Skipped when running inside an AppImage, from a Cargo `target/` dev build, or when another
+/// launcher (e.g. Gear Lever's `umi.desktop`) already manages UMI — prevents duplicate menu entries.
 pub fn install_desktop_entry() -> Result<()> {
     if is_running_in_appimage() {
         return Ok(());
@@ -60,6 +65,9 @@ pub fn install_desktop_entry() -> Result<()> {
         let _ = fs::write(&icon_path, UMI_ICON_SVG);
 
         let app_dir = data_dir.join("applications");
+        if is_cargo_dev_binary(&exec) || app_dir.join("umi.desktop").exists() {
+            return Ok(());
+        }
         fs::create_dir_all(&app_dir)?;
         let desktop_path = app_dir.join("org.umi.Notch.desktop");
         fs::write(&desktop_path, desktop_entry_contents(&exec, false))

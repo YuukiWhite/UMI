@@ -3,6 +3,7 @@ use crate::lyrics::sanitizer::sanitize_track;
 use crate::storage::LocalDb;
 use anyhow::Result;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -59,12 +60,29 @@ pub fn is_synthetic_lrc(lrc: &str) -> bool {
     false
 }
 
+/// Compact normalized fingerprint of the first 2 lyric lines for consensus voting across LRCLIB records.
+fn lyric_opening_fingerprint(lrc: &str) -> String {
+    parse_lrc(lrc)
+        .into_iter()
+        .take(2)
+        .map(|l| {
+            l.text
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 fn score_candidate(
     rec: &LrcLibRecord,
     target_dur: Option<f64>,
     target_artist: &str,
     target_title: &str,
     target_album: &str,
+    consensus: &HashMap<String, usize>,
 ) -> f64 {
     let mut score = 0.0;
 
@@ -75,6 +93,13 @@ fn score_candidate(
         let lower = synced.to_ascii_lowercase();
         if lower.contains("[verse") || lower.contains("[chorus") {
             score += 25.0;
+        }
+        let fp = lyric_opening_fingerprint(synced);
+        if let Some(&count) = consensus.get(&fp) {
+            if count > 1 && !fp.is_empty() {
+                // Strongly reward records that agree with the majority of uploads (defeats single mislabeled language uploads)
+                score -= ((count - 1).min(5) as f64) * 10.0;
+            }
         }
     } else {
         score += 1000.0;
@@ -96,7 +121,7 @@ fn score_candidate(
     if !target_title.is_empty() {
         if let Some(ref trk) = rec.track_name {
             if trk.trim().eq_ignore_ascii_case(target_title.trim()) {
-                score -= 2.0;
+                score -= 6.0;
             }
         }
     }
@@ -109,6 +134,84 @@ fn score_candidate(
     }
 
     score
+}
+
+async fn query_lrclib_for_title(
+    client: &reqwest::Client,
+    artist: &str,
+    title: &str,
+    raw_album: &str,
+    duration_sec: Option<u64>,
+    cache_key: &str,
+) -> Vec<LrcLibRecord> {
+    let mut candidates = Vec::new();
+
+    if !artist.is_empty() {
+        let mut params = vec![
+            ("track_name", title.to_string()),
+            ("artist_name", artist.to_string()),
+        ];
+        if !raw_album.trim().is_empty() {
+            params.push(("album_name", raw_album.trim().to_string()));
+        }
+        if let Some(dur) = duration_sec.filter(|&d| d > 5) {
+            params.push(("duration", dur.to_string()));
+        }
+        match client
+            .get("https://lrclib.net/api/get")
+            .query(&params)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Ok(rec) = resp.json::<LrcLibRecord>().await {
+                    if rec.synced_lyrics.is_some() || rec.plain_lyrics.is_some() {
+                        candidates.push(rec);
+                    }
+                }
+            }
+            Ok(resp) => {
+                tracing::debug!("LRCLIB /api/get HTTP {} for {}", resp.status(), cache_key);
+            }
+            Err(err) => {
+                tracing::warn!("LRCLIB /api/get error for {}: {err}", cache_key);
+            }
+        }
+    }
+
+    // Also run targeted /api/search so consensus voting can catch mislabeled or synthetic /api/get entries
+    let search_params: Vec<(&str, String)> = if !artist.is_empty() {
+        vec![
+            ("track_name", title.to_string()),
+            ("artist_name", artist.to_string()),
+        ]
+    } else {
+        vec![("q", title.to_string())]
+    };
+    match client
+        .get("https://lrclib.net/api/search")
+        .query(&search_params)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
+                for r in list {
+                    if r.synced_lyrics.is_some() || r.plain_lyrics.is_some() {
+                        candidates.push(r);
+                    }
+                }
+            }
+        }
+        Ok(resp) => {
+            tracing::debug!("LRCLIB /api/search HTTP {} for {}", resp.status(), cache_key);
+        }
+        Err(err) => {
+            tracing::warn!("LRCLIB /api/search error for {}: {err}", cache_key);
+        }
+    }
+
+    candidates
 }
 
 pub async fn fetch_lyrics(
@@ -154,90 +257,61 @@ pub async fn fetch_lyrics(
         .build()?;
 
     let target_d = duration_sec.map(|d| d as f64);
-    let mut candidates: Vec<LrcLibRecord> = Vec::new();
 
-    // 2. Exact lookup on LRCLIB /api/get (includes album_name for edition accuracy)
-    if !clean.artist.is_empty() {
-        let mut params = vec![
-            ("track_name", clean.title.clone()),
-            ("artist_name", clean.artist.clone()),
-        ];
-        if !raw_album.trim().is_empty() {
-            params.push(("album_name", raw_album.trim().to_string()));
-        }
-        if let Some(dur) = duration_sec.filter(|&d| d > 5) {
-            params.push(("duration", dur.to_string()));
-        }
-        match client
-            .get("https://lrclib.net/api/get")
-            .query(&params)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(rec) = resp.json::<LrcLibRecord>().await {
-                    if rec.synced_lyrics.is_some() || rec.plain_lyrics.is_some() {
-                        candidates.push(rec);
-                    }
-                }
-            }
-            Ok(resp) => {
-                tracing::debug!("LRCLIB /api/get HTTP {} for {}", resp.status(), clean.cache_key);
-            }
-            Err(err) => {
-                tracing::warn!("LRCLIB /api/get error for {}: {err}", clean.cache_key);
-            }
-        }
+    // 2. Primary query using full title (preserves `(feat. Kotak)` etc. for exact language/edition!)
+    let mut candidates = query_lrclib_for_title(
+        &client,
+        &clean.artist,
+        &clean.title,
+        raw_album,
+        duration_sec,
+        &clean.cache_key,
+    )
+    .await;
+
+    // 3. Fallback query stripping `feat./ft.` ONLY if full title yielded zero synced results
+    let has_any_synced = candidates.iter().any(|r| r.synced_lyrics.is_some());
+    if !has_any_synced && !clean.base_title.is_empty() && clean.base_title != clean.title {
+        let fb = query_lrclib_for_title(
+            &client,
+            &clean.artist,
+            &clean.base_title,
+            raw_album,
+            duration_sec,
+            &clean.cache_key,
+        )
+        .await;
+        candidates.extend(fb);
     }
 
-    // 3. Also query /api/search if /api/get missed OR returned a synthetic coarse LRC
-    let has_high_quality_sync = candidates
-        .iter()
-        .any(|r| r.synced_lyrics.as_deref().is_some_and(|s| !is_synthetic_lrc(s)));
-
-    if !has_high_quality_sync {
-        let search_params: Vec<(&str, String)> = if !clean.artist.is_empty() {
-            vec![
-                ("track_name", clean.title.clone()),
-                ("artist_name", clean.artist.clone()),
-            ]
-        } else {
-            vec![("q", clean.title.clone())]
-        };
-        match client
-            .get("https://lrclib.net/api/search")
-            .query(&search_params)
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(list) = resp.json::<Vec<LrcLibRecord>>().await {
-                    for r in list {
-                        if r.synced_lyrics.is_some() || r.plain_lyrics.is_some() {
-                            candidates.push(r);
-                        }
-                    }
-                }
-            }
-            Ok(resp) => {
-                tracing::debug!("LRCLIB /api/search HTTP {} for {}", resp.status(), clean.cache_key);
-            }
-            Err(err) => {
-                tracing::warn!("LRCLIB /api/search error for {}: {err}", clean.cache_key);
+    let mut consensus: HashMap<String, usize> = HashMap::new();
+    for c in &candidates {
+        if let Some(ref s) = c.synced_lyrics {
+            let fp = lyric_opening_fingerprint(s);
+            if !fp.is_empty() {
+                *consensus.entry(fp).or_insert(0) += 1;
             }
         }
     }
 
     let best = candidates.into_iter().min_by(|a, b| {
-        score_candidate(a, target_d, &clean.artist, &clean.title, raw_album)
-            .partial_cmp(&score_candidate(
-                b,
-                target_d,
-                &clean.artist,
-                &clean.title,
-                raw_album,
-            ))
-            .unwrap_or(std::cmp::Ordering::Equal)
+        score_candidate(
+            a,
+            target_d,
+            &clean.artist,
+            &clean.title,
+            raw_album,
+            &consensus,
+        )
+        .partial_cmp(&score_candidate(
+            b,
+            target_d,
+            &clean.artist,
+            &clean.title,
+            raw_album,
+            &consensus,
+        ))
+        .unwrap_or(std::cmp::Ordering::Equal)
     });
 
     if let Some(rec) = best {
@@ -303,6 +377,7 @@ mod tests {
         assert!(is_synthetic_lrc(synthetic));
         assert!(!is_synthetic_lrc(accurate));
 
+        let empty_consensus = HashMap::new();
         let fake_rec = LrcLibRecord {
             track_name: Some("Bila Kau Tak Disampingku".into()),
             artist_name: Some("Sheila On 7".into()),
@@ -325,14 +400,46 @@ mod tests {
                 Some(256.0),
                 "Sheila On 7",
                 "Bila Kau Tak Disampingku",
-                "Kisah Klasik Untuk Masa Depan"
+                "Kisah Klasik Untuk Masa Depan",
+                &empty_consensus,
             ) < score_candidate(
                 &fake_rec,
                 Some(256.0),
                 "Sheila On 7",
                 "Bila Kau Tak Disampingku",
-                "Kisah Klasik Untuk Masa Depan"
+                "Kisah Klasik Untuk Masa Depan",
+                &empty_consensus,
             )
+        );
+    }
+
+    #[test]
+    fn consensus_beats_mislabeled_french_upload_for_jet_lag_feat_kotak() {
+        let french = "[00:15.71]Quel heure est-il où tu es?\n[00:19.87]Un autre avion et tu repars";
+        let english = "[00:06.70]Oh-whoa\n[00:10.08]Oh-whoa (so jet-lagged)\n[00:13.93]What time is it where you are?";
+        let mut consensus = HashMap::new();
+        consensus.insert(lyric_opening_fingerprint(french), 1);
+        consensus.insert(lyric_opening_fingerprint(english), 4);
+
+        let fr_rec = LrcLibRecord {
+            track_name: Some("Jet Lag (feat. Kotak)".into()),
+            artist_name: Some("Simple Plan".into()),
+            album_name: Some("Jet Lag (feat. Kotak)".into()),
+            synced_lyrics: Some(french.into()),
+            plain_lyrics: None,
+            duration: Some(202.0),
+        };
+        let en_rec = LrcLibRecord {
+            track_name: Some("Jet Lag (feat. Kotak)".into()),
+            artist_name: Some("Simple Plan".into()),
+            album_name: Some("Get Your Heart On!".into()),
+            synced_lyrics: Some(english.into()),
+            plain_lyrics: None,
+            duration: Some(202.0),
+        };
+        assert!(
+            score_candidate(&en_rec, Some(202.0), "Simple Plan", "Jet Lag (feat. Kotak)", "Jet Lag (feat. Kotak)", &consensus)
+                < score_candidate(&fr_rec, Some(202.0), "Simple Plan", "Jet Lag (feat. Kotak)", "Jet Lag (feat. Kotak)", &consensus)
         );
     }
 }

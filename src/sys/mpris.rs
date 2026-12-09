@@ -35,7 +35,7 @@ pub async fn run_mpris_watcher(
     let (art_tx, mut art_rx) = tokio::sync::mpsc::channel::<(String, Option<PathBuf>)>(8);
 
     loop {
-        let poll_ms = if is_playing { 400 } else { 900 };
+        let poll_ms = if is_playing { 300 } else { 900 };
         let sleep = tokio::time::sleep(Duration::from_millis(poll_ms));
         tokio::pin!(sleep);
 
