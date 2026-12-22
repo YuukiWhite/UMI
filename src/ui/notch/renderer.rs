@@ -50,7 +50,6 @@ pub struct LiveData<'a> {
     pub copied_flash_idx: Option<usize>,
     pub phase3: Phase3Data<'a>,
     pub phase4: Phase4Data<'a>,
-    pub ai_entry_visible: bool,
 }
 
 /// Interactive hit-test regions for Music, Lyrics, and Shelf/Clipboard controls.
@@ -1490,21 +1489,6 @@ fn draw_expanded_shell(
         return;
     }
 
-    if sm.current == NotchState::AiAnswer {
-        phase4::draw_state_16_ai_answer(cr, x, top_y, w, h, unit, &live.phase4, alpha);
-        let (lx, ly) = frame.left_arrow_center();
-        let (rx, ry) = frame.right_arrow_center();
-        let ar = frame.arrow_radius();
-        draw_pager_arrow(cr, lx - 10.0 * unit, top_y + ly, ar * 0.88, true, frame.left_arrow_hovered, alpha * 0.9);
-        draw_pager_arrow(cr, rx + 10.0 * unit, top_y + ry, ar * 0.88, false, frame.right_arrow_hovered, alpha * 0.9);
-        draw_bottom_dots(cr, x, top_y, w, h, unit, sm, frame, alpha);
-        return;
-    }
-
-    if page == NotchPageId::AskAi {
-        phase4::draw_state_15_ai_prompt(cr, x, top_y, w, h, unit, &live.phase4, live.ai_entry_visible, alpha);
-    }
-
     // 1. Header Row (Card 06 Music omits left title, matching FigCraft)
     if page != NotchPageId::Music {
         cr.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
@@ -1557,15 +1541,6 @@ fn draw_expanded_shell(
                     false,
                     (0.490, 0.827, 0.988, 0.85 * alpha),
                 );
-            }
-            NotchPageId::AskAi => {
-                cr.set_source_rgba(0.925, 0.937, 0.969, alpha);
-                cr.move_to(x + 42.0 * unit, top_y + 23.0 * unit);
-                let _ = cr.show_text("Ask ");
-                let w_ask = cr.text_extents("Ask ").map(|e| e.x_advance()).unwrap_or(28.0 * unit);
-                cr.set_source_rgba(0.490, 0.827, 0.988, alpha);
-                cr.move_to(x + 42.0 * unit + w_ask, top_y + 23.0 * unit);
-                let _ = cr.show_text("UMI AI");
             }
             NotchPageId::AiLimits => {
                 cr.set_source_rgba(0.925, 0.937, 0.969, alpha);
@@ -1637,7 +1612,7 @@ fn draw_expanded_shell(
         cr.set_source_rgba(0.796, 0.831, 0.882, alpha);
         cr.move_to(px + 18.0 * unit, py + 12.5 * unit);
         let _ = cr.show_text(&format!("{active_n} active"));
-    } else if page != NotchPageId::AskAi {
+    } else {
         draw_live_eq(
             cr,
             x + w - 50.0 * unit,
@@ -1649,19 +1624,14 @@ fn draw_expanded_shell(
         );
     }
 
-    // 2. Pager Arrow Buttons (always accessible including Ask UMI AI)
+    // 2. Pager Arrow Buttons
     let (lx, ly) = frame.left_arrow_center();
     let (rx, ry) = frame.right_arrow_center();
     let ar = frame.arrow_radius();
-    if page == NotchPageId::AskAi {
-        draw_pager_arrow(cr, lx - 10.0 * unit, top_y + ly, ar * 0.88, true, frame.left_arrow_hovered, alpha * 0.9);
-        draw_pager_arrow(cr, rx + 10.0 * unit, top_y + ry, ar * 0.88, false, frame.right_arrow_hovered, alpha * 0.9);
-    } else {
-        if page != NotchPageId::Music || frame.left_arrow_hovered {
-            draw_pager_arrow(cr, lx, top_y + ly, ar, true, frame.left_arrow_hovered, alpha);
-        }
-        draw_pager_arrow(cr, rx, top_y + ry, ar, false, frame.right_arrow_hovered, alpha);
+    if page != NotchPageId::Music || frame.left_arrow_hovered {
+        draw_pager_arrow(cr, lx, top_y + ly, ar, true, frame.left_arrow_hovered, alpha);
     }
+    draw_pager_arrow(cr, rx, top_y + ry, ar, false, frame.right_arrow_hovered, alpha);
 
     // 3. Page Content Body
     match page {
@@ -1673,7 +1643,6 @@ fn draw_expanded_shell(
         NotchPageId::Shelf => phase3::draw_state_11_shelf(cr, x, top_y, unit, &live.phase3, alpha),
         NotchPageId::Todo => phase3::draw_state_13_todo(cr, x, top_y, unit, &live.phase3, alpha),
         NotchPageId::Widgets => phase3::draw_state_14_widgets(cr, x, top_y, unit, &live.phase3, alpha),
-        NotchPageId::AskAi => {} // Already drawn beneath header glow
         NotchPageId::AiLimits => phase4::draw_state_17_ai_limits(cr, x, top_y, unit, &live.phase4, alpha),
     }
 
@@ -2450,7 +2419,6 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai::AiResponse;
     use crate::config::UmiConfig;
     use crate::domain::pomodoro::PomodoroEngine;
     use crate::domain::prayer_calc::compute_schedule_for_date;
@@ -2462,7 +2430,7 @@ mod tests {
     fn renders_phase4_figcraft_states_to_ppm() {
         let scale = 1.3;
         let canvas_w = 700;
-        let row_heights = [224, 224, 224, 110];
+        let row_heights = [224, 110];
         let total_h: i32 = row_heights.iter().sum::<i32>() + 40;
 
         let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, canvas_w, total_h)
@@ -2479,13 +2447,6 @@ mod tests {
         let water = WaterSummary::default();
         let sample_media = MediaSnapshot::default();
         let sample_lyrics = LyricsData::Synced(vec![LyricLine { time_ms: 0, text: "test".into() }]);
-        let sample_ai = AiResponse {
-            prompt_echo: "You: Summarize today's design sprint".into(),
-            answer: "• Finalized UMI Tapered Notch logo across all sizes\n• Built 7 colorful Settings screens & tray quick-menu\n• Ready to ship Pure Rust Phase 4".into(),
-            latency_ms: 420,
-            provider_label: "UMI AI".into(),
-            auto_copy: false,
-        };
         let quotas = vec![
             QuotaSnapshot {
                 provider_id: "antigravity".into(),
@@ -2546,19 +2507,10 @@ mod tests {
                 widgets_cfg: &cfg.widgets,
                 telemetry: &sample_tel,
             },
-            phase4: Phase4Data {
-                translate_mode: false,
-                ai_loading: false,
-                ai_response: Some(&sample_ai),
-                ai_copied_flash: false,
-                quotas: &quotas,
-            },
-            ai_entry_visible: false,
+            phase4: Phase4Data { quotas: &quotas },
         };
 
-        let states: [(NotchState, f64); 4] = [
-            (NotchState::AiPrompt, 1.0),
-            (NotchState::AiAnswer, 1.0),
+        let states: [(NotchState, f64); 2] = [
             (NotchState::AiLimits, 1.0),
             (
                 NotchState::QuotaLow {
@@ -2582,11 +2534,6 @@ mod tests {
 
             let mut sm = StateMachine::new(cfg.pages.active.clone(), true);
             match st {
-                NotchState::AiPrompt => sm.jump_to_page(NotchPageId::AskAi),
-                NotchState::AiAnswer => {
-                    sm.jump_to_page(NotchPageId::AskAi);
-                    sm.current = NotchState::AiAnswer;
-                }
                 NotchState::AiLimits => sm.jump_to_page(NotchPageId::AiLimits),
                 _ => sm.current = st.clone(),
             }
@@ -2733,14 +2680,7 @@ mod tests {
                 widgets_cfg: &cfg.widgets,
                 telemetry: &sample_tel,
             },
-            phase4: Phase4Data {
-                translate_mode: false,
-                ai_loading: false,
-                ai_response: None,
-                ai_copied_flash: false,
-                quotas: &quotas,
-            },
-            ai_entry_visible: false,
+            phase4: Phase4Data { quotas: &quotas },
         };
 
         // 1. Mascot Expressions Strip (5 expressions side by side)
@@ -2826,7 +2766,7 @@ mod tests {
                 ("07 · Focus Pomodoro", NotchState::FocusTimer, 1.0),
                 ("09 · Prayer Sun Arc", NotchState::Prayer, 1.0),
                 ("10 · Water Reminder", NotchState::Water, 1.0),
-                ("15 · Ask UMI AI", NotchState::AiPrompt, 1.0),
+                ("14 · Customizable Widgets", NotchState::Widgets, 1.0),
                 ("17 · AI Limits (Codex Live)", NotchState::AiLimits, 1.0),
             ];
 
@@ -2853,7 +2793,7 @@ mod tests {
                     NotchState::FocusTimer => sm.jump_to_page(NotchPageId::Focus),
                     NotchState::Prayer => sm.jump_to_page(NotchPageId::Prayer),
                     NotchState::Water => sm.jump_to_page(NotchPageId::Water),
-                    NotchState::AiPrompt => sm.jump_to_page(NotchPageId::AskAi),
+                    NotchState::Widgets => sm.jump_to_page(NotchPageId::Widgets),
                     NotchState::AiLimits => sm.jump_to_page(NotchPageId::AiLimits),
                     _ => sm.current = st.clone(),
                 }
@@ -2963,14 +2903,7 @@ mod tests {
                 widgets_cfg: &cfg.widgets,
                 telemetry: &tel,
             },
-            phase4: Phase4Data {
-                translate_mode: false,
-                ai_loading: false,
-                ai_response: None,
-                ai_copied_flash: false,
-                quotas: &[],
-            },
-            ai_entry_visible: false,
+            phase4: Phase4Data { quotas: &[] },
         };
 
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1460, 480).expect("surf");
@@ -3104,14 +3037,7 @@ mod tests {
                 widgets_cfg: &cfg.widgets,
                 telemetry: &tel,
             },
-            phase4: Phase4Data {
-                translate_mode: false,
-                ai_loading: false,
-                ai_response: None,
-                ai_copied_flash: false,
-                quotas: &[],
-            },
-            ai_entry_visible: false,
+            phase4: Phase4Data { quotas: &[] },
         };
 
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1140, 680).expect("surf");

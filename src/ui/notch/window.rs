@@ -1,4 +1,3 @@
-use crate::ai::{AiRequest, AiResponse};
 use crate::config::{self, AiConfig, NotchPageId, UmiConfig, WidgetKind};
 use crate::domain::pomodoro::PomodoroEngine;
 use crate::domain::prayer_calc::{compute_today_schedule, PrayerSchedule};
@@ -13,9 +12,7 @@ use crate::ui::notch::phase3::{
     focus_hit_zones, shelf_hit_zones, tasks_for_date, todo_hit_zones, water_hit_zones,
     water_settings_hit_zones, widgets_hit_zones, Phase3Data,
 };
-use crate::ui::notch::phase4::{
-    ai_answer_hit_zones, ai_limits_hit_zones, ai_prompt_hit_zones, Phase4Data,
-};
+use crate::ui::notch::phase4::{ai_limits_hit_zones, Phase4Data};
 use crate::ui::notch::renderer::{
     accent_aura_stops, draw_notch, mascot_needs_redraw, LiveData, RenderFrame,
 };
@@ -104,21 +101,15 @@ struct NotchRuntime {
     todo_entry_open: bool,
     telemetry: WidgetTelemetry,
     last_telemetry_tick: Instant,
-    // Phase 4 Ask UMI AI, Smart OCR & AI Limits state
-    ai_req_tx: async_channel::Sender<AiRequest>,
+    // Phase 4 AI Limits state
     quota_refresh_tx: async_channel::Sender<()>,
-    ai_translate_mode: bool,
-    ai_loading: bool,
-    ai_last_request: Option<AiRequest>,
-    ai_response: Option<AiResponse>,
-    ai_copied_flash: bool,
     quotas: Vec<QuotaSnapshot>,
     // Phase 5 Desktop Settings window handle
     settings_win: Option<glib::WeakRef<ApplicationWindow>>,
 }
 
 impl NotchRuntime {
-    fn sync_targets(&mut self, window: &ApplicationWindow, ai_entry: &Entry) {
+    fn sync_targets(&mut self, window: &ApplicationWindow) {
         let tier = self.sm.current.tier(self.config.general.minimal_notch_mode);
         let geom = tier.geometry();
         let expanded_mix = if self.sm.current.is_expanded_or_wide() {
@@ -135,23 +126,9 @@ impl NotchRuntime {
             self.config.appearance.spring_speed,
         );
 
-        let show_ai_entry = self.sm.current == NotchState::AiPrompt;
-        if WidgetExt::is_visible(ai_entry) != show_ai_entry {
-            ai_entry.set_visible(show_ai_entry);
-            if show_ai_entry {
-                ai_entry.grab_focus();
-            }
-        }
-        ai_entry.set_placeholder_text(Some(if self.ai_translate_mode {
-            "Type text to translate into Indonesian · Enter to send"
-        } else {
-            "Ask UMI anything, translate, or type 100usd to idr= ..."
-        }));
-
         let kb_mode = if self.sm.current.is_expanded_or_wide()
             || self.sm.current.requires_keyboard()
             || self.todo_entry_open
-            || show_ai_entry
         {
             KeyboardMode::OnDemand
         } else {
@@ -175,16 +152,6 @@ impl NotchRuntime {
                 self.quotas.len(),
             );
         }
-    }
-
-    fn submit_ai_request(&mut self, req: AiRequest, window: &ApplicationWindow, ai_entry: &Entry) {
-        self.ai_loading = true;
-        self.ai_last_request = Some(req.clone());
-        self.sm.jump_to_page(NotchPageId::AskAi);
-        self.sm.current = NotchState::AiAnswer;
-        self.sm.interactive_lock = false;
-        let _ = self.ai_req_tx.try_send(req);
-        self.sync_targets(window, ai_entry);
     }
 
     fn cancel_timers(&mut self) {
@@ -217,7 +184,6 @@ pub fn build_notch_window(
     event_tx: async_channel::Sender<AppEvent>,
     media_cmd_tx: async_channel::Sender<MediaCommand>,
     clip_copy_tx: async_channel::Sender<String>,
-    ai_req_tx: async_channel::Sender<AiRequest>,
     quota_refresh_tx: async_channel::Sender<()>,
     ai_cfg: Arc<RwLock<AiConfig>>,
     rt_handle: tokio::runtime::Handle,
@@ -300,20 +266,6 @@ pub fn build_notch_window(
     todo_entry.add_css_class("umi-inline-entry");
     overlay.add_overlay(&todo_entry);
 
-    // Transparent live GTK4 Entry positioned inside Notch 15 Ask UMI AI glowing prompt box
-    let ai_entry = Entry::builder()
-        .placeholder_text("Ask UMI anything, translate, or type 100usd to idr= ...")
-        .visible(false)
-        .has_frame(false)
-        .halign(Align::Center)
-        .valign(Align::Start)
-        .width_request((392.0 * unit) as i32)
-        .margin_top((48.0 * unit) as i32)
-        .margin_end((16.0 * unit) as i32)
-        .build();
-    ai_entry.add_css_class("umi-ai-entry");
-    overlay.add_overlay(&ai_entry);
-
     let mut init_dot_active = [0.0_f64; 12];
     if sm.active_page_idx < 12 {
         init_dot_active[sm.active_page_idx] = 1.0;
@@ -395,23 +347,16 @@ pub fn build_notch_window(
         todo_entry_open: false,
         telemetry: init_telemetry,
         last_telemetry_tick: Instant::now(),
-        ai_req_tx,
         quota_refresh_tx,
-        ai_translate_mode: false,
-        ai_loading: false,
-        ai_last_request: None,
-        ai_response: None,
-        ai_copied_flash: false,
         quotas: Vec::new(),
         settings_win: None,
     }));
-    rt.borrow_mut().sync_targets(&window, &ai_entry);
+    rt.borrow_mut().sync_targets(&window);
 
     // Inline To-do entry Enter handler (saves with due_date = YYYY-MM-DD for selected calendar date)
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         todo_entry.connect_activate(move |entry| {
             let text = entry.text().to_string();
             entry.set_text("");
@@ -431,46 +376,15 @@ pub fn build_notch_window(
                     st.todo_scroll = 0;
                 }
             }
-            if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                st.sync_targets(&w, &ae);
-            }
-        });
-    }
-
-    // Ask UMI AI prompt Enter handler + lock while typing
-    {
-        let rt = Rc::clone(&rt);
-        let win_weak = window.downgrade();
-        ai_entry.connect_activate(move |entry| {
-            let prompt = entry.text().to_string();
-            if prompt.trim().is_empty() {
-                return;
-            }
-            entry.set_text("");
-            let mut st = rt.borrow_mut();
-            let req = AiRequest::Ask {
-                prompt,
-                translate_mode: st.ai_translate_mode,
-            };
             if let Some(w) = win_weak.upgrade() {
-                st.submit_ai_request(req, &w, entry);
+                st.sync_targets(&w);
             }
         });
     }
-    {
-        let rt = Rc::clone(&rt);
-        ai_entry.connect_changed(move |entry| {
-            let has_text = !entry.text().is_empty();
-            rt.borrow_mut().sm.interactive_lock = has_text;
-        });
-    }
-
-    // Ask UMI AI prompt keyboard shortcuts (Tab / Left / Right / Esc) are handled in Capture phase on `window` below.
 
     // Cairo draw callback
     {
         let rt = Rc::clone(&rt);
-        let ai_weak = ai_entry.downgrade();
         drawing.set_draw_func(move |_area, cr, w, h| {
             let state = rt.borrow();
             let mut frame = RenderFrame::from_state(
@@ -496,10 +410,6 @@ pub fn build_notch_window(
             frame.mascot_happy_boost = state.mascot_happy_boost;
             frame.volume_anim_pct = state.volume_anim_pct;
             frame.volume_event_age_sec = state.volume_last_event_at.elapsed().as_secs_f64();
-            let ai_vis = ai_weak
-                .upgrade()
-                .map(|e| WidgetExt::is_visible(&e))
-                .unwrap_or(false);
             let live = LiveData {
                 battery_pct: state.battery_pct,
                 media: &state.media,
@@ -526,13 +436,8 @@ pub fn build_notch_window(
                     telemetry: &state.telemetry,
                 },
                 phase4: Phase4Data {
-                    translate_mode: state.ai_translate_mode,
-                    ai_loading: state.ai_loading,
-                    ai_response: state.ai_response.as_ref(),
-                    ai_copied_flash: state.ai_copied_flash,
                     quotas: &state.quotas,
                 },
-                ai_entry_visible: ai_vis,
             };
             draw_notch(cr, &frame, &state.sm, &state.config, &live);
         });
@@ -542,7 +447,6 @@ pub fn build_notch_window(
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         let rt_handle_tick = rt_handle.clone();
         let event_tx_tick = event_tx.clone();
         drawing.add_tick_callback(move |area, clock| {
@@ -568,10 +472,10 @@ pub fn build_notch_window(
                         kind: NotificationKind::Pomodoro,
                     });
                     if st.sm.current.is_peek() {
-                        schedule_peek_dismiss(&rt, &mut st, &win_weak, &ai_weak);
+                        schedule_peek_dismiss(&rt, &mut st, &win_weak);
                     }
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                 }
             }
@@ -596,10 +500,10 @@ pub fn build_notch_window(
                         kind: NotificationKind::Prayer(faith),
                     });
                     if st.sm.current.is_peek() {
-                        schedule_peek_dismiss(&rt, &mut st, &win_weak, &ai_weak);
+                        schedule_peek_dismiss(&rt, &mut st, &win_weak);
                     }
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                 }
             }
@@ -779,7 +683,6 @@ pub fn build_notch_window(
                 || style_moving
                 || volume_moving
                 || st.pomodoro.running
-                || st.ai_loading
                 || (st.media.playing
                     && (matches!(
                         st.sm.current,
@@ -800,14 +703,13 @@ pub fn build_notch_window(
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         drop_target.connect_enter(move |_dt, _x, _y| {
             let mut st = rt.borrow_mut();
             st.cancel_timers();
             st.shelf_drag_over = true;
             st.sm.jump_to_page(NotchPageId::Shelf);
-            if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                st.sync_targets(&w, &ae);
+            if let Some(w) = win_weak.upgrade() {
+                st.sync_targets(&w);
             }
             gdk::DragAction::COPY
         });
@@ -825,7 +727,6 @@ pub fn build_notch_window(
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         drop_target.connect_drop(move |_dt, value, _x, _y| {
             let mut st = rt.borrow_mut();
             st.shelf_drag_over = false;
@@ -854,8 +755,8 @@ pub fn build_notch_window(
                     added_any = true;
                 }
             }
-            if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                st.sync_targets(&w, &ae);
+            if let Some(w) = win_weak.upgrade() {
+                st.sync_targets(&w);
             }
             added_any
         });
@@ -903,12 +804,11 @@ pub fn build_notch_window(
     }
     drawing.add_controller(drag_source);
 
-    // Hover motion controller attached to overlay so hovering ai_entry never triggers false leave
+    // Hover motion controller attached to overlay so hovering inline entries never triggers false leave
     let motion = EventControllerMotion::new();
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         let area_weak = drawing.downgrade();
         motion.connect_enter(move |_ctrl, _x, _y| {
             let mut st = rt.borrow_mut();
@@ -918,8 +818,8 @@ pub fn build_notch_window(
             }
             if st.sm.current.is_compact() {
                 st.sm.expand();
-                if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                    st.sync_targets(&w, &ae);
+                if let Some(w) = win_weak.upgrade() {
+                    st.sync_targets(&w);
                 }
                 if let Some(a) = area_weak.upgrade() {
                     a.queue_draw();
@@ -943,25 +843,18 @@ pub fn build_notch_window(
                     false,
                 );
                 let top_y = frame.top_y(st.config.appearance.style);
-                let unit = frame.scale / 1.3;
-                let is_ai = matches!(st.sm.current, NotchState::AiPrompt | NotchState::AiAnswer);
-                let x_off = if is_ai { 10.0 * unit } else { 0.0 };
                 let (lx, ly) = frame.left_arrow_center();
                 let (rx, ry) = frame.right_arrow_center();
-                let hit_r = if is_ai {
-                    frame.arrow_radius() * 0.88 + 5.0
-                } else {
-                    frame.arrow_radius() + 4.0
-                };
+                let hit_r = frame.arrow_radius() + 4.0;
                 let prev_l = st.left_arrow_hovered;
                 let prev_r = st.right_arrow_hovered;
                 let prev_dot = st.hovered_dot_idx;
                 let show_nav = st.sm.current.is_expanded_or_wide()
                     && !matches!(st.sm.current, NotchState::Lyrics | NotchState::InNotchSettings);
                 st.left_arrow_hovered =
-                    show_nav && ((mx - (lx - x_off)).hypot(my - (top_y + ly)) <= hit_r);
+                    show_nav && ((mx - lx).hypot(my - (top_y + ly)) <= hit_r);
                 st.right_arrow_hovered =
-                    show_nav && ((mx - (rx + x_off)).hypot(my - (top_y + ry)) <= hit_r);
+                    show_nav && ((mx - rx).hypot(my - (top_y + ry)) <= hit_r);
                 st.hovered_dot_idx = if show_nav {
                     frame
                         .dot_hit_rects(top_y, st.sm.pages.len(), st.sm.active_page_idx)
@@ -985,7 +878,6 @@ pub fn build_notch_window(
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         let area_weak = drawing.downgrade();
         motion.connect_leave(move |_ctrl| {
             let mut st = rt.borrow_mut();
@@ -1002,18 +894,17 @@ pub fn build_notch_window(
             if st.sm.current.is_expanded_or_wide() && st.pending_collapse.is_none() {
                 let rt_cb = Rc::clone(&rt);
                 let win_cb = win_weak.clone();
-                let ai_cb = ai_weak.clone();
                 let area_cb = area_weak.clone();
                 let id = glib::timeout_add_local_once(Duration::from_millis(70), move || {
                     let mut st = rt_cb.borrow_mut();
                     st.pending_collapse = None;
-                    if !st.hover_active && !st.todo_entry_open && !st.ai_loading {
+                    if !st.hover_active && !st.todo_entry_open {
                         st.sm.collapse(false);
                         if st.sm.current.is_peek() {
-                            schedule_peek_dismiss(&rt_cb, &mut st, &win_cb, &ai_cb);
+                            schedule_peek_dismiss(&rt_cb, &mut st, &win_cb);
                         }
-                        if let (Some(w), Some(ae)) = (win_cb.upgrade(), ai_cb.upgrade()) {
-                            st.sync_targets(&w, &ae);
+                        if let Some(w) = win_cb.upgrade() {
+                            st.sync_targets(&w);
                         }
                         if let Some(a) = area_cb.upgrade() {
                             a.queue_draw();
@@ -1033,7 +924,6 @@ pub fn build_notch_window(
         let win_weak = window.downgrade();
         let area_weak = drawing.downgrade();
         let entry_weak = todo_entry.downgrade();
-        let ai_weak = ai_entry.downgrade();
         let event_tx_click = event_tx.clone();
         let ai_cfg_click = Arc::clone(&ai_cfg);
         let rt_handle_click = rt_handle.clone();
@@ -1380,110 +1270,7 @@ pub fn build_notch_window(
                     }
                 }
 
-                // 6. Ask UMI AI Prompt (15)
-                if !handled && st.sm.current == NotchState::AiPrompt {
-                    let az = ai_prompt_hit_zones(x, top_y, unit);
-                    if az.send_btn.contains(cx, cy) {
-                        if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                            let prompt = ae.text().to_string();
-                            if !prompt.trim().is_empty() {
-                                ae.set_text("");
-                                let req = AiRequest::Ask {
-                                    prompt,
-                                    translate_mode: st.ai_translate_mode,
-                                };
-                                st.submit_ai_request(req, &w, &ae);
-                            }
-                        }
-                        handled = true;
-                    } else if az.input_box.contains(cx, cy) {
-                        if let Some(ae) = ai_weak.upgrade() {
-                            ae.grab_focus();
-                        }
-                        handled = true;
-                    } else if az.chip_summarize.contains(cx, cy) {
-                        if let Some(ae) = ai_weak.upgrade() {
-                            ae.set_text("Summarize: ");
-                            ae.set_position(-1);
-                            ae.grab_focus();
-                        }
-                        handled = true;
-                    } else if az.chip_translate.contains(cx, cy) {
-                        st.ai_translate_mode = !st.ai_translate_mode;
-                        if let Some(ae) = ai_weak.upgrade() {
-                            ae.grab_focus();
-                        }
-                        handled = true;
-                    } else if az.chip_ocr.contains(cx, cy) {
-                        if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                            st.submit_ai_request(AiRequest::SmartOcr, &w, &ae);
-                        }
-                        handled = true;
-                    } else if az.chip_math.contains(cx, cy) {
-                        if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                            st.ai_translate_mode = false;
-                            st.submit_ai_request(
-                                AiRequest::Ask {
-                                    prompt: "100usd to idr=".into(),
-                                    translate_mode: false,
-                                },
-                                &w,
-                                &ae,
-                            );
-                        }
-                        handled = true;
-                    }
-                }
-
-                // 7. Ask UMI AI Answer (16)
-                if !handled && st.sm.current == NotchState::AiAnswer {
-                    let az = ai_answer_hit_zones(x, top_y, unit);
-                    if az.mode_ask.contains(cx, cy) || az.mode_translate.contains(cx, cy) {
-                        let new_tr = az.mode_translate.contains(cx, cy);
-                        if st.ai_translate_mode != new_tr {
-                            st.ai_translate_mode = new_tr;
-                            if let Some(AiRequest::Ask { prompt, .. }) = st.ai_last_request.clone() {
-                                if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                                    st.submit_ai_request(
-                                        AiRequest::Ask {
-                                            prompt,
-                                            translate_mode: new_tr,
-                                        },
-                                        &w,
-                                        &ae,
-                                    );
-                                }
-                            }
-                        }
-                        handled = true;
-                    } else if az.copy_btn.contains(cx, cy) {
-                        if let Some(ref resp) = st.ai_response {
-                            let _ = st.clip_copy_tx.try_send(resp.answer.clone());
-                            st.ai_copied_flash = true;
-                            let rt_f = Rc::clone(&rt);
-                            let area_f = area_weak.clone();
-                            glib::timeout_add_local_once(Duration::from_millis(900), move || {
-                                rt_f.borrow_mut().ai_copied_flash = false;
-                                if let Some(a) = area_f.upgrade() {
-                                    a.queue_draw();
-                                }
-                            });
-                        }
-                        handled = true;
-                    } else if az.retry_btn.contains(cx, cy) {
-                        if let Some(last) = st.ai_last_request.clone() {
-                            if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                                st.submit_ai_request(last, &w, &ae);
-                            }
-                        }
-                        handled = true;
-                    } else if az.followup_btn.contains(cx, cy) {
-                        st.sm.current = NotchState::AiPrompt;
-                        handled = true;
-                    }
-                }
-
-                // 8. AI Limits (17) refresh pill
+                // 6. AI Limits (17) refresh pill
                 if !handled && st.sm.current == NotchState::AiLimits {
                     let lz = ai_limits_hit_zones(x, top_y, unit);
                     if lz.refresh_pill.contains(cx, cy) {
@@ -1492,7 +1279,7 @@ pub fn build_notch_window(
                     }
                 }
 
-                // 9. Bottom pager dots (hoverable & clickable jump-to-page) + Left/Right arrows
+                // 7. Bottom pager dots (hoverable & clickable jump-to-page) + Left/Right arrows
                 if !handled && !matches!(st.sm.current, NotchState::Lyrics | NotchState::InNotchSettings) {
                     let dot_rects =
                         frame.dot_hit_rects(top_y, st.sm.pages.len(), st.sm.active_page_idx);
@@ -1511,17 +1298,10 @@ pub fn build_notch_window(
                     }
 
                     if !handled {
-                        let is_ai =
-                            matches!(st.sm.current, NotchState::AiPrompt | NotchState::AiAnswer);
-                        let x_off = if is_ai { 10.0 * unit } else { 0.0 };
                         let (lx, ly) = frame.left_arrow_center();
                         let (rx, ry) = frame.right_arrow_center();
-                        let hit_r = if is_ai {
-                            frame.arrow_radius() * 0.88 + 6.0
-                        } else {
-                            frame.arrow_radius() + 6.0
-                        };
-                        if (cx - (lx - x_off)).hypot(cy - (top_y + ly)) <= hit_r {
+                        let hit_r = frame.arrow_radius() + 6.0;
+                        if (cx - lx).hypot(cy - (top_y + ly)) <= hit_r {
                             st.sm.interactive_lock = false;
                             if st.todo_entry_open {
                                 st.todo_entry_open = false;
@@ -1530,7 +1310,7 @@ pub fn build_notch_window(
                                 }
                             }
                             st.sm.prev_page();
-                        } else if (cx - (rx + x_off)).hypot(cy - (top_y + ry)) <= hit_r {
+                        } else if (cx - rx).hypot(cy - (top_y + ry)) <= hit_r {
                             st.sm.interactive_lock = false;
                             if st.todo_entry_open {
                                 st.todo_entry_open = false;
@@ -1543,8 +1323,8 @@ pub fn build_notch_window(
                     }
                 }
             }
-            if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                st.sync_targets(&w, &ae);
+            if let Some(w) = win_weak.upgrade() {
+                st.sync_targets(&w);
             }
         });
     }
@@ -1557,7 +1337,6 @@ pub fn build_notch_window(
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
-        let ai_weak = ai_entry.downgrade();
         scroll.connect_scroll(move |_ctrl, dx, dy| {
             let mut st = rt.borrow_mut();
             if !st.sm.current.is_expanded_or_wide() {
@@ -1567,14 +1346,14 @@ pub fn build_notch_window(
                 let max_s = st.tasks.len() - 3;
                 if dy > 0.0 && st.todo_scroll < max_s {
                     st.todo_scroll += 1;
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                     return glib::Propagation::Stop;
                 } else if dy < 0.0 && st.todo_scroll > 0 {
                     st.todo_scroll -= 1;
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                     return glib::Propagation::Stop;
                 }
@@ -1587,22 +1366,21 @@ pub fn build_notch_window(
                 st.sm.interactive_lock = false;
                 st.sm.prev_page();
             }
-            if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                st.sync_targets(&w, &ae);
+            if let Some(w) = win_weak.upgrade() {
+                st.sync_targets(&w);
             }
             glib::Propagation::Stop
         });
     }
     overlay.add_controller(scroll);
 
-    // Window keyboard controller in CAPTURE phase so GtkEntry/GtkText never swallows Left/Right/Tab
+    // Window keyboard controller in CAPTURE phase so inline entries never swallow Left/Right/Esc
     let keys = EventControllerKey::new();
     keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
         let entry_weak = todo_entry.downgrade();
-        let ai_weak = ai_entry.downgrade();
         let event_tx_key = event_tx.clone();
         keys.connect_key_pressed(move |_ctrl, key, _code, mods| {
             if key == gdk::Key::comma && mods.contains(gdk::ModifierType::CONTROL_MASK) {
@@ -1610,22 +1388,8 @@ pub fn build_notch_window(
                 return glib::Propagation::Stop;
             }
             let mut st = rt.borrow_mut();
-            let ai_has_text = ai_weak
-                .upgrade()
-                .map(|e| !e.text().is_empty())
-                .unwrap_or(false);
-            let typing = st.todo_entry_open
-                || (st.sm.current == NotchState::AiPrompt
-                    && ai_has_text
-                    && !mods.contains(gdk::ModifierType::ALT_MASK));
+            let typing = st.todo_entry_open;
             match key {
-                gdk::Key::Tab if st.sm.current == NotchState::AiPrompt => {
-                    st.ai_translate_mode = !st.ai_translate_mode;
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
-                    }
-                    glib::Propagation::Stop
-                }
                 gdk::Key::Escape => {
                     if st.todo_entry_open {
                         st.todo_entry_open = false;
@@ -1638,32 +1402,27 @@ pub fn build_notch_window(
                         st.sm.toggle_lyrics();
                     } else if st.sm.current == NotchState::InNotchSettings {
                         st.sm.current = NotchState::Water;
-                    } else if st.sm.current == NotchState::AiAnswer {
-                        st.sm.current = NotchState::AiPrompt;
                     } else {
-                        if let Some(ae) = ai_weak.upgrade() {
-                            ae.set_text("");
-                        }
                         st.sm.collapse(true);
                     }
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left if !typing => {
                     st.sm.interactive_lock = false;
                     st.sm.prev_page();
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Right if !typing => {
                     st.sm.interactive_lock = false;
                     st.sm.next_page();
-                    if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                        st.sync_targets(&w, &ae);
+                    if let Some(w) = win_weak.upgrade() {
+                        st.sync_targets(&w);
                     }
                     glib::Propagation::Stop
                 }
@@ -1673,13 +1432,12 @@ pub fn build_notch_window(
     }
     window.add_controller(keys);
 
-    // Event loop for IPC, Tray, KDE Watchers, Ask UMI AI, Smart OCR, AI Limits & Settings
+    // Event loop for IPC, Tray, KDE Watchers, AI Limits & Settings
     {
         let rt = Rc::clone(&rt);
         let win_weak = window.downgrade();
         let area_weak = drawing.downgrade();
         let todo_weak = todo_entry.downgrade();
-        let ai_weak = ai_entry.downgrade();
         let app_weak = app.downgrade();
         let event_tx_ev = event_tx.clone();
         let ai_cfg_ev = Arc::clone(&ai_cfg);
@@ -1693,17 +1451,6 @@ pub fn build_notch_window(
                     AppEvent::ToggleNotch => {
                         st.cancel_timers();
                         st.sm.toggle_expand();
-                    }
-                    AppEvent::OpenAskAi => {
-                        st.cancel_timers();
-                        st.sm.open_ask_ai();
-                    }
-                    AppEvent::TriggerOcr => {
-                        st.cancel_timers();
-                        if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                            st.submit_ai_request(AiRequest::SmartOcr, &w, &ae);
-                            continue;
-                        }
                     }
                     AppEvent::OpenSettings => {
                         if let Some(app_inst) = app_weak.upgrade() {
@@ -1842,15 +1589,6 @@ pub fn build_notch_window(
                         st.prayer = compute_today_schedule(&st.config.prayer);
                         let _ = config::save(&st.config);
                     }
-                    AppEvent::AiResponseReady(resp) => {
-                        st.ai_loading = false;
-                        if resp.auto_copy {
-                            let _ = st.clip_copy_tx.try_send(resp.answer.clone());
-                        }
-                        st.ai_response = Some(resp);
-                        st.sm.jump_to_page(NotchPageId::AskAi);
-                        st.sm.current = NotchState::AiAnswer;
-                    }
                     AppEvent::QuotasUpdated(snaps) => {
                         st.quotas = snaps;
                     }
@@ -1884,15 +1622,11 @@ pub fn build_notch_window(
                             st.last_input_rect = None;
                         }
                         if let Some(w) = win_weak.upgrade() {
-                            if layer_changed {
-                                w.set_layer(if st.config.general.hide_in_fullscreen {
-                                    Layer::Top
-                                } else {
-                                    Layer::Overlay
-                                });
-                            }
                             if monitor_changed {
                                 apply_target_monitor(&w, st.config.appearance.display_monitor.as_deref());
+                            }
+                            if layer_changed || monitor_changed {
+                                raise_notch_above_panel(&w, st.config.general.hide_in_fullscreen);
                             }
                         }
                         st.tray_flags
@@ -1957,11 +1691,6 @@ pub fn build_notch_window(
                                     te.set_margin_start(0);
                                 }
                             }
-                            if let Some(ae) = ai_weak.upgrade() {
-                                ae.set_width_request((392.0 * u) as i32);
-                                ae.set_margin_top((48.0 * u) as i32);
-                                ae.set_margin_end((16.0 * u) as i32);
-                            }
                             st.last_input_rect = None;
                         }
                     }
@@ -1977,32 +1706,69 @@ pub fn build_notch_window(
                 }
 
                 if triggered_peek {
-                    schedule_peek_dismiss(&rt, &mut st, &win_weak, &ai_weak);
+                    schedule_peek_dismiss(&rt, &mut st, &win_weak);
                 }
 
-                if let (Some(w), Some(ae)) = (win_weak.upgrade(), ai_weak.upgrade()) {
-                    st.sync_targets(&w, &ae);
+                if let Some(w) = win_weak.upgrade() {
+                    st.sync_targets(&w);
                 }
             }
         });
     }
 
     window.set_child(Some(&overlay));
+
+    // At KDE Plasma login, plasmashell's Top Panel (also Layer::Top) often maps 1–8s after autostart apps
+    // and can stack above UMI. Re-promote umi-notch above the top panel automatically after map.
+    {
+        let rt_map = Rc::clone(&rt);
+        window.connect_map(move |win| {
+            for delay_ms in [500_u64, 2000, 5000, 9500] {
+                let win_w = win.downgrade();
+                let rt_c = Rc::clone(&rt_map);
+                glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+                    if let Some(w) = win_w.upgrade() {
+                        let hide_fs = rt_c.borrow().config.general.hide_in_fullscreen;
+                        raise_notch_above_panel(&w, hide_fs);
+                    }
+                });
+            }
+        });
+    }
+
     window
+}
+
+/// Ensure `umi-notch` is stacked above KDE Plasma's Top Panel on KWin Wayland.
+/// When `hide_in_fullscreen` is enabled (`Layer::Top`), a brief `Overlay -> Top` re-layer
+/// places UMI at the top of `Layer::Top` above `plasmashell` while still letting fullscreen apps cover it.
+fn raise_notch_above_panel(window: &ApplicationWindow, hide_in_fullscreen: bool) {
+    window.set_layer(Layer::Overlay);
+    if hide_in_fullscreen {
+        let win_back = window.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            if let Some(w) = win_back.upgrade() {
+                w.set_layer(Layer::Top);
+                if let Some(child) = w.child() {
+                    child.queue_draw();
+                }
+            }
+        });
+    } else if let Some(child) = window.child() {
+        child.queue_draw();
+    }
 }
 
 fn schedule_peek_dismiss(
     rt: &Rc<RefCell<NotchRuntime>>,
     st: &mut NotchRuntime,
     win_weak: &glib::WeakRef<ApplicationWindow>,
-    ai_weak: &glib::WeakRef<Entry>,
 ) {
     if let Some(id) = st.pending_peek_dismiss.take() {
         id.remove();
     }
     let rt_cb = Rc::clone(rt);
     let win_cb = win_weak.clone();
-    let ai_cb = ai_weak.clone();
     let dismiss_ms = if matches!(st.sm.current, NotchState::Volume { .. }) {
         1600
     } else {
@@ -2014,10 +1780,10 @@ fn schedule_peek_dismiss(
         if st.sm.current.is_peek() {
             st.sm.dismiss_peek();
             if st.sm.current.is_peek() {
-                schedule_peek_dismiss(&rt_cb, &mut st, &win_cb, &ai_cb);
+                schedule_peek_dismiss(&rt_cb, &mut st, &win_cb);
             }
-            if let (Some(w), Some(ae)) = (win_cb.upgrade(), ai_cb.upgrade()) {
-                st.sync_targets(&w, &ae);
+            if let Some(w) = win_cb.upgrade() {
+                st.sync_targets(&w);
             }
         }
     });

@@ -38,6 +38,7 @@ fn desktop_entry_contents(exec: &str, autostart: bool) -> String {
     );
     if autostart {
         s.push_str("X-GNOME-Autostart-enabled=true\n");
+        s.push_str("X-KDE-autostart-phase=2\n");
         s.push_str("X-KDE-autostart-after=panel\n");
     }
     s

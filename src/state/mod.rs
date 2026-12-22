@@ -1,7 +1,6 @@
 pub mod machine;
 pub mod spring;
 
-use crate::ai::AiResponse;
 use crate::config::{NotchPageId, UmiConfig};
 use crate::lyrics::LyricLine;
 use crate::quota::QuotaSnapshot;
@@ -84,8 +83,6 @@ pub enum MediaCommand {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     ToggleNotch,
-    OpenAskAi,
-    TriggerOcr,
     OpenSettings,
     JumpToPage(NotchPageId),
     ToggleStartAtLogin,
@@ -124,8 +121,7 @@ pub enum AppEvent {
         latitude: f64,
         longitude: f64,
     },
-    // Phase 4 AI & Quota events
-    AiResponseReady(AiResponse),
+    // Quota events
     QuotasUpdated(Vec<QuotaSnapshot>),
     QuotaLowAlert {
         provider: String,

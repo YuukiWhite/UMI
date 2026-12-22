@@ -1,5 +1,6 @@
 /target
 /dist
+*.figcraft
 *.swp
 *~
 .DS_Store

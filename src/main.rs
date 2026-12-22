@@ -1,4 +1,3 @@
-mod ai;
 mod cli;
 mod config;
 mod domain;
@@ -10,7 +9,6 @@ mod storage;
 mod sys;
 mod ui;
 
-use ai::AiRequest;
 use anyhow::Result;
 use clap::Parser;
 use cli::{Cli, CliCommand};
@@ -99,16 +97,8 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    // Handle CLI commands directly (SetKey -> KDE Wallet, others -> D-Bus IPC to running daemon)
+    // Handle CLI subcommands over D-Bus IPC to running daemon
     if let Some(cmd) = args.command {
-        if let CliCommand::SetKey { provider, api_key } = cmd {
-            rt.block_on(storage::secrets::save_secret(&provider, &api_key))?;
-            println!(
-                "Saved encrypted {} key to KDE Wallet (folder: umi).",
-                storage::secrets::key_name_for_provider(&provider)
-            );
-            return Ok(());
-        }
         return rt.block_on(ipc::send_cli_command(cmd));
     }
 
@@ -133,7 +123,6 @@ fn main() -> Result<()> {
     let (tx, rx) = async_channel::unbounded::<AppEvent>();
     let (media_cmd_tx, media_cmd_rx) = async_channel::unbounded::<MediaCommand>();
     let (clip_copy_tx, clip_copy_rx) = async_channel::unbounded::<String>();
-    let (ai_req_tx, ai_req_rx) = async_channel::unbounded::<AiRequest>();
     let (quota_refresh_tx, quota_refresh_rx) = async_channel::unbounded::<()>();
     let status_text = Arc::new(RwLock::new("starting".to_string()));
 
@@ -163,7 +152,6 @@ fn main() -> Result<()> {
         tx.clone(),
         media_cmd_rx,
         clip_copy_rx,
-        ai_req_rx,
         quota_refresh_rx,
         db.clone(),
         cfg.prayer.auto_location,
@@ -206,7 +194,6 @@ fn main() -> Result<()> {
             event_tx.clone(),
             media_cmd_tx.clone(),
             clip_copy_tx.clone(),
-            ai_req_tx.clone(),
             quota_refresh_tx.clone(),
             Arc::clone(&ai_cfg),
             rt_handle.clone(),

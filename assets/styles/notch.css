@@ -47,16 +47,3 @@ entry.umi-inline-entry {
     font-size: 12px;
     box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
 }
-
-entry.umi-ai-entry {
-    background-color: transparent;
-    background-image: none;
-    color: #FFFFFF;
-    caret-color: #38BDF8;
-    border: none;
-    box-shadow: none;
-    outline: none;
-    padding: 0 4px;
-    font-family: "Inter", "Noto Sans", sans-serif;
-    font-size: 13px;
-}

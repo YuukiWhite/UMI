@@ -26,16 +26,6 @@ impl UmiIpcService {
         Ok(())
     }
 
-    async fn ask(&self) -> zbus::fdo::Result<()> {
-        let _ = self.tx.send(AppEvent::OpenAskAi).await;
-        Ok(())
-    }
-
-    async fn ocr(&self) -> zbus::fdo::Result<()> {
-        let _ = self.tx.send(AppEvent::TriggerOcr).await;
-        Ok(())
-    }
-
     async fn open_settings(&self) -> zbus::fdo::Result<()> {
         let _ = self.tx.send(AppEvent::OpenSettings).await;
         Ok(())
@@ -66,8 +56,6 @@ impl UmiIpcService {
 )]
 trait UmiNotch {
     async fn toggle(&self) -> zbus::Result<()>;
-    async fn ask(&self) -> zbus::Result<()>;
-    async fn ocr(&self) -> zbus::Result<()>;
     async fn open_settings(&self) -> zbus::Result<()>;
     async fn jump_page(&self, name: &str) -> zbus::Result<bool>;
     async fn status(&self) -> zbus::Result<String>;
@@ -93,14 +81,12 @@ pub async fn send_cli_command(cmd: CliCommand) -> Result<()> {
     let proxy = UmiNotchProxy::new(&conn).await?;
     match cmd {
         CliCommand::Toggle => proxy.toggle().await?,
-        CliCommand::Ask => proxy.ask().await?,
-        CliCommand::Ocr => proxy.ocr().await?,
         CliCommand::Settings => proxy.open_settings().await?,
         CliCommand::Page { name } => {
             let ok = proxy.jump_page(&name).await?;
             if !ok {
                 anyhow::bail!(
-                    "Unknown page '{name}'. Try: music, focus, prayer, water, shelf, todo, widgets, ai, limits"
+                    "Unknown page '{name}'. Try: music, focus, prayer, water, shelf, todo, widgets, limits"
                 );
             }
         }
@@ -108,7 +94,6 @@ pub async fn send_cli_command(cmd: CliCommand) -> Result<()> {
             let state = proxy.status().await?;
             println!("{state}");
         }
-        CliCommand::SetKey { .. } => {}
     }
     Ok(())
 }

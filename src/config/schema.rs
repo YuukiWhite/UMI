@@ -64,7 +64,6 @@ pub enum NotchPageId {
     Shelf,
     Todo,
     Widgets,
-    AskAi,
     AiLimits,
 }
 
@@ -78,7 +77,6 @@ impl NotchPageId {
             Self::Shelf => "Shelf",
             Self::Todo => "TodoList",
             Self::Widgets => "Widgets",
-            Self::AskAi => "Ask UMI AI",
             Self::AiLimits => "AI Limits",
         }
     }
@@ -92,7 +90,6 @@ impl NotchPageId {
             "shelf" | "files" => Some(Self::Shelf),
             "todo" | "tasks" => Some(Self::Todo),
             "widgets" | "widget" => Some(Self::Widgets),
-            "ai" | "ask" | "ask_ai" => Some(Self::AskAi),
             "limits" | "quota" | "ai_limits" => Some(Self::AiLimits),
             _ => None,
         }
@@ -156,9 +153,31 @@ impl Default for AppearanceConfig {
     }
 }
 
+/// Deserialize `pages.active` while gracefully dropping removed legacy page IDs (like `"ask_ai"`).
+fn deserialize_pages_active<'de, D>(deserializer: D) -> Result<Vec<NotchPageId>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<String>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Some(pid) = NotchPageId::from_cli_name(&item) {
+            if !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+    }
+    if out.is_empty() {
+        Ok(PagesConfig::default().active)
+    } else {
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PagesConfig {
+    #[serde(deserialize_with = "deserialize_pages_active")]
     pub active: Vec<NotchPageId>,
 }
 
@@ -173,7 +192,6 @@ impl Default for PagesConfig {
                 NotchPageId::Shelf,
                 NotchPageId::Todo,
                 NotchPageId::Widgets,
-                NotchPageId::AskAi,
                 NotchPageId::AiLimits,
             ],
         }
@@ -467,15 +485,6 @@ impl Default for WidgetsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AiConfig {
-    /// Active provider: "gemini" | "claude" | "openai" | "ollama"
-    pub provider: String,
-    pub gemini_model: String,
-    pub claude_model: String,
-    pub openai_base_url: String,
-    pub openai_model: String,
-    pub ollama_url: String,
-    pub ollama_model: String,
-    pub translate_target_lang: String,
     pub low_quota_threshold_pct: u8,
     pub quota_providers: Vec<String>,
 }
@@ -483,14 +492,6 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            provider: "gemini".to_string(),
-            gemini_model: "gemini-2.5-flash".to_string(),
-            claude_model: "claude-sonnet-4-5".to_string(),
-            openai_base_url: "https://api.openai.com/v1".to_string(),
-            openai_model: "gpt-4o-mini".to_string(),
-            ollama_url: "http://127.0.0.1:11434".to_string(),
-            ollama_model: "llama3.2".to_string(),
-            translate_target_lang: "Indonesian".to_string(),
             low_quota_threshold_pct: 20,
             quota_providers: vec!["codex".to_string()],
         }
@@ -522,5 +523,31 @@ impl Default for UmiConfig {
             widgets: WidgetsConfig::default(),
             ai: AiConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_with_ask_ai_deserializes_cleanly() {
+        let legacy_toml = r#"
+[pages]
+active = ["music", "focus", "ask_ai", "ai_limits"]
+
+[ai]
+provider = "gemini"
+gemini_model = "gemini-2.5-flash"
+low_quota_threshold_pct = 15
+quota_providers = ["codex", "claude"]
+"#;
+        let cfg: UmiConfig = toml::from_str(legacy_toml).expect("legacy config must deserialize");
+        assert_eq!(
+            cfg.pages.active,
+            vec![NotchPageId::Music, NotchPageId::Focus, NotchPageId::AiLimits]
+        );
+        assert_eq!(cfg.ai.low_quota_threshold_pct, 15);
+        assert_eq!(cfg.ai.quota_providers, vec!["codex", "claude"]);
     }
 }

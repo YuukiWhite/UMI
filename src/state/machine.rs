@@ -103,8 +103,6 @@ pub enum NotchState {
     Clipboard,
     Todo,
     Widgets,
-    AiPrompt,
-    AiAnswer,
     AiLimits,
     // Wide (08)
     Lyrics,
@@ -131,7 +129,7 @@ impl NotchState {
     }
 
     pub fn requires_keyboard(&self) -> bool {
-        matches!(self, Self::AiPrompt | Self::AiAnswer | Self::Todo)
+        matches!(self, Self::Todo)
     }
 
     pub fn is_compact(&self) -> bool {
@@ -162,7 +160,6 @@ impl NotchState {
             NotchPageId::Shelf => Self::Shelf,
             NotchPageId::Todo => Self::Todo,
             NotchPageId::Widgets => Self::Widgets,
-            NotchPageId::AskAi => Self::AiPrompt,
             NotchPageId::AiLimits => Self::AiLimits,
         }
     }
@@ -185,8 +182,6 @@ impl NotchState {
             Self::Clipboard => "12-clipboard",
             Self::Todo => "13-todo",
             Self::Widgets => "14-widgets",
-            Self::AiPrompt => "15-ai-prompt",
-            Self::AiAnswer => "16-ai-answer",
             Self::AiLimits => "17-ai-limits",
             Self::QuotaLow { .. } => "18-quota-low",
         }
@@ -304,11 +299,6 @@ impl StateMachine {
         self.current = NotchState::from_page(page);
     }
 
-    pub fn open_ask_ai(&mut self) {
-        self.jump_to_page(NotchPageId::AskAi);
-        self.interactive_lock = true;
-    }
-
     pub fn toggle_lyrics(&mut self) {
         if self.current == NotchState::Lyrics {
             self.current = NotchState::Music;
@@ -391,17 +381,18 @@ mod tests {
         let mut sm = StateMachine::new(PagesConfig::default().active, true);
         assert_eq!(sm.current, NotchState::Resting);
 
-        sm.open_ask_ai();
-        assert_eq!(sm.current, NotchState::AiPrompt);
+        sm.jump_to_page(NotchPageId::Todo);
+        sm.interactive_lock = true;
+        assert_eq!(sm.current, NotchState::Todo);
         assert!(sm.interactive_lock);
 
         // Normal collapse is blocked while user is typing
         sm.collapse(false);
-        assert_eq!(sm.current, NotchState::AiPrompt);
+        assert_eq!(sm.current, NotchState::Todo);
 
         // Incoming peek queues instead of interrupting typing
         sm.enqueue_peek(NotchState::Charging { battery_pct: 84 });
-        assert_eq!(sm.current, NotchState::AiPrompt);
+        assert_eq!(sm.current, NotchState::Todo);
 
         // Forced collapse (Esc) pops queued peek
         sm.collapse(true);

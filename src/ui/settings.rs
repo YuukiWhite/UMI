@@ -4,7 +4,7 @@ use crate::config::{
 };
 use crate::domain::prayer_calc::compute_today_schedule;
 use crate::state::AppEvent;
-use crate::storage::{secrets, LocalDb};
+use crate::storage::LocalDb;
 use crate::sys::desktop;
 use crate::ui::notch::renderer::accent_aura_stops;
 use directories::BaseDirs;
@@ -14,8 +14,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DrawingArea,
-    DropDown, Entry, GestureDrag, HeaderBar, Label, Orientation, Overlay, PasswordEntry, PickFlags,
-    Scale, ScrolledWindow, Separator, Stack, StackTransitionType, StringList, Switch,
+    DropDown, Entry, GestureDrag, HeaderBar, Label, Orientation, Overlay, PickFlags, Scale,
+    ScrolledWindow, Separator, Stack, StackTransitionType, StringList, Switch,
 };
 use std::cell::RefCell;
 use std::f64::consts::PI;
@@ -86,12 +86,6 @@ const ALL_PAGES: &[(NotchPageId, &str, &str, &str)] = &[
         "Widgets (2 Slots)",
         "Calendar, Battery, Weather, World Clock",
         "#60A5FA",
-    ),
-    (
-        NotchPageId::AskAi,
-        "Ask UMI AI",
-        "Multi-provider BYOK chat, Translate, Quick Math & OCR",
-        "#C084FC",
     ),
     (
         NotchPageId::AiLimits,
@@ -213,7 +207,7 @@ pub fn build_settings_window(
         ("pages", "Notch Pages", "▤", "umi-badge-pages"),
         ("focus", "Focus & Water", "◷", "umi-badge-focus"),
         ("prayer", "Prayer & Devotion", "☾", "umi-badge-prayer"),
-        ("ai", "AI & Shortcuts", "✧", "umi-badge-ai"),
+        ("ai", "AI Limits & Shortcuts", "✧", "umi-badge-ai"),
         ("about", "About & Data", "◈", "umi-badge-about"),
         ("widgets", "Widgets & Calendar", "▦", "umi-badge-widgets"),
     ];
@@ -711,14 +705,14 @@ fn build_screen_general(ctx: &SettingsCtx, select_tab: Rc<dyn Fn(&str)>) -> GtkB
     summary_card.append(&pages_row);
     summary_card.append(&make_sep());
 
-    // Ask UMI Shortcut keycaps
+    // Toggle Notch Shortcut keycaps
     let sc_row = GtkBox::new(Orientation::Horizontal, 6);
-    let scl = Label::new(Some("Ask UMI Shortcut"));
+    let scl = Label::new(Some("Toggle Notch Shortcut"));
     scl.add_css_class("umi-row-title");
     scl.set_hexpand(true);
     scl.set_xalign(0.0);
     sc_row.append(&scl);
-    for k in ["Ctrl", "Alt", "Space"] {
+    for k in ["Meta", "N"] {
         let cap = Label::new(Some(k));
         cap.add_css_class("umi-keycap");
         sc_row.append(&cap);
@@ -2472,191 +2466,19 @@ fn build_screen_widgets_calendar(ctx: &SettingsCtx) -> GtkBox {
     page
 }
 
-/// Screen 6 · AI Assistant & Global Shortcuts
+/// Screen 6 · AI Limits & Global Shortcuts
 fn build_screen_ai(ctx: &SettingsCtx) -> GtkBox {
     let page = GtkBox::new(Orientation::Vertical, 10);
     page.append(&page_header(
-        "AI Assistant & Global Shortcuts",
-        "Manage BYOK API keys (KWallet encrypted), AI Quota scripts, and global hotkeys.",
+        "AI Limits & Global Shortcuts",
+        "Track AI subscription quotas, manage custom quota scripts, and view global hotkeys.",
     ));
 
     let cfg_init = ctx.cfg.borrow().clone();
 
-    page.append(&section_label("AI ASSISTANT & KWALLET BYOK"));
+    page.append(&section_label("AI LIMITS & QUOTA TRACKING"));
     let ai_card = GtkBox::new(Orientation::Vertical, 10);
     ai_card.add_css_class("umi-card");
-
-    // Provider segmented selector
-    let prov_row = GtkBox::new(Orientation::Horizontal, 6);
-    let prov_lbl = Label::new(Some("AI Provider"));
-    prov_lbl.add_css_class("umi-row-title");
-    prov_lbl.set_hexpand(true);
-    prov_lbl.set_xalign(0.0);
-    prov_row.append(&prov_lbl);
-    let p_btns: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
-    let key_status = Label::new(Some("Checking KWallet..."));
-    key_status.add_css_class("umi-warn-pill");
-
-    let check_kwallet_status = {
-        let rt_h = ctx.rt_handle.clone();
-        let status_lbl = key_status.clone();
-        Rc::new(move |provider: String| {
-            if provider == "ollama" {
-                status_lbl.set_text("Local · No key needed");
-                status_lbl.remove_css_class("umi-warn-pill");
-                status_lbl.add_css_class("umi-verified-pill");
-                return;
-            }
-            let (tx, rx) = async_channel::bounded::<bool>(1);
-            let p_clone = provider.clone();
-            rt_h.spawn(async move {
-                let ok = secrets::read_secret(&p_clone).await.is_some();
-                let _ = tx.send(ok).await;
-            });
-            let sl = status_lbl.clone();
-            glib::spawn_future_local(async move {
-                if let Ok(has_key) = rx.recv().await {
-                    if has_key {
-                        sl.set_text("✓ Saved in KWallet");
-                        sl.remove_css_class("umi-warn-pill");
-                        sl.add_css_class("umi-verified-pill");
-                    } else {
-                        sl.set_text("Key not set");
-                        sl.remove_css_class("umi-verified-pill");
-                        sl.add_css_class("umi-warn-pill");
-                    }
-                }
-            });
-        })
-    };
-    check_kwallet_status(cfg_init.ai.provider.clone());
-
-    for (pid, name) in [
-        ("gemini", "Gemini (BYOK)"),
-        ("claude", "Claude"),
-        ("openai", "OpenAI"),
-        ("ollama", "Ollama Local"),
-    ] {
-        let b = Button::with_label(name);
-        b.add_css_class("umi-seg-btn");
-        if cfg_init.ai.provider == pid {
-            b.add_css_class("active");
-        }
-        let c = ctx.clone();
-        let pbs = Rc::clone(&p_btns);
-        let ck = Rc::clone(&check_kwallet_status);
-        let pid_s = pid.to_string();
-        b.connect_clicked(move |_| {
-            c.cfg.borrow_mut().ai.provider = pid_s.clone();
-            for (id, btn) in pbs.borrow().iter() {
-                if id == &pid_s {
-                    btn.add_css_class("active");
-                } else {
-                    btn.remove_css_class("active");
-                }
-            }
-            c.commit();
-            ck(pid_s.clone());
-        });
-        prov_row.append(&b);
-        p_btns.borrow_mut().push((pid.to_string(), b));
-    }
-    ai_card.append(&prov_row);
-    ai_card.append(&make_sep());
-
-    // Encrypted API Key input + Save to KWallet
-    let key_row = GtkBox::new(Orientation::Horizontal, 8);
-    let key_lbl = Label::new(Some("API Key (KWallet)"));
-    key_lbl.add_css_class("umi-row-title");
-    key_lbl.set_width_request(125);
-    key_lbl.set_xalign(0.0);
-    let key_entry = PasswordEntry::new();
-    key_entry.set_show_peek_icon(true);
-    key_entry.set_placeholder_text(Some("Paste API key → saved encrypted in KDE Wallet"));
-    key_entry.set_hexpand(true);
-    key_entry.add_css_class("umi-settings-entry");
-
-    let save_key_btn = Button::with_label("Save Key");
-    save_key_btn.add_css_class("umi-action-btn");
-    {
-        let c = ctx.clone();
-        let ke = key_entry.clone();
-        let sl = key_status.clone();
-        save_key_btn.connect_clicked(move |_| {
-            let secret = ke.text().to_string();
-            if secret.trim().is_empty() {
-                return;
-            }
-            let provider = c.cfg.borrow().ai.provider.clone();
-            let (tx, rx) = async_channel::bounded::<Result<(), String>>(1);
-            c.rt_handle.spawn(async move {
-                let res = secrets::save_secret(&provider, &secret)
-                    .await
-                    .map_err(|e| e.to_string());
-                let _ = tx.send(res).await;
-            });
-            let ke2 = ke.clone();
-            let sl2 = sl.clone();
-            glib::spawn_future_local(async move {
-                if let Ok(res) = rx.recv().await {
-                    match res {
-                        Ok(()) => {
-                            ke2.set_text("");
-                            sl2.set_text("✓ Saved in KWallet");
-                            sl2.remove_css_class("umi-warn-pill");
-                            sl2.add_css_class("umi-verified-pill");
-                        }
-                        Err(e) => {
-                            sl2.set_text(&format!("Error: {}", e.chars().take(24).collect::<String>()));
-                            sl2.remove_css_class("umi-verified-pill");
-                            sl2.add_css_class("umi-warn-pill");
-                        }
-                    }
-                }
-            });
-        });
-    }
-    key_row.append(&key_lbl);
-    key_row.append(&key_entry);
-    key_row.append(&save_key_btn);
-    key_row.append(&key_status);
-    ai_card.append(&key_row);
-    ai_card.append(&make_sep());
-
-    // Gemini Model & Quota scripts folder
-    let model_row = GtkBox::new(Orientation::Horizontal, 8);
-    let m_lbl = Label::new(Some("Gemini Model"));
-    m_lbl.add_css_class("umi-row-title");
-    m_lbl.set_width_request(125);
-    m_lbl.set_xalign(0.0);
-    let model_entry = Entry::new();
-    model_entry.set_text(&cfg_init.ai.gemini_model);
-    model_entry.set_hexpand(true);
-    model_entry.add_css_class("umi-settings-entry");
-    {
-        let c = ctx.clone();
-        model_entry.connect_changed(move |e| {
-            let txt = e.text().trim().to_string();
-            if !txt.is_empty() {
-                c.cfg.borrow_mut().ai.gemini_model = txt;
-                c.commit();
-            }
-        });
-    }
-    let scripts_btn = Button::with_label("Quota Scripts Folder");
-    scripts_btn.add_css_class("umi-seg-btn");
-    scripts_btn.connect_clicked(|_| {
-        if let Some(base) = BaseDirs::new() {
-            let p = base.config_dir().join("umi/quota-scripts");
-            let _ = std::fs::create_dir_all(&p);
-            let _ = std::process::Command::new("xdg-open").arg(p).spawn();
-        }
-    });
-    model_row.append(&m_lbl);
-    model_row.append(&model_entry);
-    model_row.append(&scripts_btn);
-    ai_card.append(&model_row);
-    ai_card.append(&make_sep());
 
     // Tracked AI Subscriptions (only show providers the user actually subscribes to)
     let track_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -2709,6 +2531,32 @@ fn build_screen_ai(ctx: &SettingsCtx) -> GtkBox {
         track_row.append(&b);
     }
     ai_card.append(&track_row);
+    ai_card.append(&make_sep());
+
+    // Custom Quota Scripts Folder row
+    let scripts_row = GtkBox::new(Orientation::Horizontal, 8);
+    let scripts_left = GtkBox::new(Orientation::Vertical, 1);
+    scripts_left.set_hexpand(true);
+    let scripts_title = Label::new(Some("Custom Quota Scripts"));
+    scripts_title.add_css_class("umi-row-title");
+    scripts_title.set_xalign(0.0);
+    let scripts_sub = Label::new(Some("Drop executable scripts outputting JSON into ~/.config/umi/quota-scripts"));
+    scripts_sub.add_css_class("umi-row-sub");
+    scripts_sub.set_xalign(0.0);
+    scripts_left.append(&scripts_title);
+    scripts_left.append(&scripts_sub);
+    let scripts_btn = Button::with_label("Open Folder");
+    scripts_btn.add_css_class("umi-seg-btn");
+    scripts_btn.connect_clicked(|_| {
+        if let Some(base) = BaseDirs::new() {
+            let p = base.config_dir().join("umi/quota-scripts");
+            let _ = std::fs::create_dir_all(&p);
+            let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+        }
+    });
+    scripts_row.append(&scripts_left);
+    scripts_row.append(&scripts_btn);
+    ai_card.append(&scripts_row);
     page.append(&ai_card);
 
     // Shortcuts table
@@ -2717,11 +2565,7 @@ fn build_screen_ai(ctx: &SettingsCtx) -> GtkBox {
     sc_card.add_css_class("umi-card");
 
     let shortcuts: &[(&str, &str, &[&str])] = &[
-        ("Ask UMI Overlay", "Open AI prompt directly inside the notch", &["Ctrl", "Alt", "Space"]),
-        ("Translate Mode", "Press while inside Ask UMI to toggle translation", &["Tab"]),
-        ("Smart Screen OCR", "Capture region on screen → Gemini Vision OCR", &["Ctrl", "Alt", "O"]),
         ("Toggle UMI Notch", "Expand or collapse notch from any workspace", &["Meta", "N"]),
-        ("Quick Math & Currency", "Type 100usd to idr= in Ask UMI to convert live", &["="]),
         ("Open UMI Settings", "Open this preferences window while notch focused", &["Ctrl", ","]),
     ];
 
@@ -2801,8 +2645,8 @@ fn build_screen_about(ctx: &SettingsCtx) -> GtkBox {
             format!("{water_ml} ml today · {shelf_n} files"),
         ),
         (
-            "Clipboard History & API Keys",
-            "Klipper sync · KWallet encrypted".to_string(),
+            "Clipboard History",
+            "Klipper D-Bus live sync".to_string(),
         ),
     ]
     .iter()
